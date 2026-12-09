@@ -27,7 +27,7 @@ def load_json(path):
 
 def save_json(path, data):
     with path.open("w", encoding="utf-8") as output:
-        json.dump(data, output, ensure_ascii=False)
+        json.dump(data, output, ensure_ascii=False, indent=4)
         output.write("\n")
 
 
