@@ -1549,6 +1549,8 @@ def main() -> None:
     args = parse_args()
     graph_building_kwargs = json.loads(args.graph_building_kwargs)
     device = torch.device(args.device if torch.cuda.is_available() else "cpu")
+    if args.method == "recursive_dmon":
+        torch.manual_seed(args.seed)
 
     if args.embedding_only:
         if args.method != "recursive_kmeans" or args.graph_embedding_method != "semantic":

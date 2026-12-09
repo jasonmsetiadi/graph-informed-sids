@@ -177,6 +177,7 @@ def build_codes(
 
     unclustered_strategy:
       - special: use the same special id -1 at every level.
+      - shared: reserve a nonnegative code for all unclustered items at each level.
       - unique: use item id as the code for unclustered values.
       - error: fail if any -1 is present.
     append_unique_leaf:
@@ -189,6 +190,7 @@ def build_codes(
 
     n_items = len(labels[0])
     codes: dict[str, list[str]] = {}
+    shared_ids = [int(arr.max(initial=-1)) + 1 for arr in labels] if unclustered_strategy == "shared" else None
 
     for item_id in range(n_items):
         item_tokens = []
@@ -201,6 +203,8 @@ def build_codes(
                     cid = item_id
                 elif unclustered_strategy == "special":
                     cid = -1
+                elif unclustered_strategy == "shared":
+                    cid = shared_ids[level_idx]
                 else:
                     raise ValueError(f"Unknown unclustered_strategy={unclustered_strategy!r}")
             item_tokens.append(prefixes[level_idx].format(cid))
@@ -246,7 +250,7 @@ def parse_args():
     p.add_argument("--reindex_contiguous", action="store_true", help="Remap cluster ids per level to compact 0..K-1 ids.")
     p.add_argument(
         "--unclustered_strategy",
-        choices=["special", "unique", "error"],
+        choices=["special", "shared", "unique", "error"],
         default="unique",
         help="How to handle label -1/unclustered items. Default gives each such item unique per-level ids.",
     )

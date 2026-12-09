@@ -54,9 +54,23 @@ This clusters the full catalog by content and writes the four files to
 `data/Beauty_recursive_kmeans/`. The default is four levels with up to six
 children per cluster, followed by a fifth token that distinguishes items with
 the same cluster path. Change the tree with `--recursive-levels` and
-`--recursive-factor`. Both tokenizers reuse embeddings cached under
+`--recursive-factor`. The tokenizers reuse embeddings cached under
 `cache/sid_inputs/<dataset>/`. Use `--embeddings-path` to supply a precomputed
 FLAN-T5-XL float32 `.npy` matrix in ascending numeric item ID order.
+
+To generate RecDMoN SIDs using the same embeddings and an interaction graph, run:
+
+```shell
+python scripts/generate_sid_inputs.py --dataset Beauty --tokenizer recdmon \
+  --input-dir data/Beauty
+```
+
+RecDMoN builds an adjacent-item graph from histories with the last two events
+held out. It defaults to six children per split, four levels, and 1,000
+training epochs per split. Use `--recursive-factor`, `--recursive-levels`, or
+`--recursive-epochs` to change those settings. Items absent from the training
+graph share a reserved cluster path and receive distinct final tokens. The
+four files are written to `data/Beauty_recdmon/`.
 
 ## Reproducing Experiments
 

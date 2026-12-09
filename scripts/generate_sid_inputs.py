@@ -144,20 +144,39 @@ def train_rqvae(args, embeddings_path, histories_path, work_dir, device):
     return load_json(cache / f"{args.dataset}.index.rqvae.json")
 
 
-def cluster_recursive_kmeans(args, embeddings_path, work_dir):
+def cluster_recursive(args, embeddings_path, work_dir, device, histories_path=None):
     hierarchy_path = work_dir / "graph_hierarchy_labels.json"
     index_path = work_dir / "index.json"
+    if args.tokenizer == "recdmon":
+        cluster_args = [
+            "--method=recursive_dmon",
+            f"--interactions_path={histories_path}",
+            "--graph_type=adjacent_cooc",
+            "--skip_n_last=2",
+            "--lr=3e-4",
+            "--assign_hidden_dim=256",
+            "--dropout=0.0",
+            f"--recursive_epochs={args.recursive_epochs}",
+            "--max_dense_nodes=100000",
+            f"--device={device}",
+        ]
+        unclustered_strategy = "shared"
+    else:
+        cluster_args = [
+            "--method=recursive_kmeans",
+            "--graph_embedding_method=semantic",
+            "--embedding_only",
+            "--device=cpu",
+        ]
+        unclustered_strategy = "error"
     subprocess.run(
         [
             sys.executable, "-u", str(REPO_ROOT / "gensid" / "hierarchical_mincut_clustering.py"),
-            "--method=recursive_kmeans",
-            "--graph_embedding_method=semantic",
+            *cluster_args,
             f"--embeddings_path={embeddings_path}",
-            "--embedding_only",
             f"--recursive_factor={args.recursive_factor}",
             f"--recursive_levels={args.recursive_levels}",
             f"--seed={args.seed}",
-            "--device=cpu",
             f"--output_dir={work_dir}",
         ],
         cwd=REPO_ROOT,
@@ -169,7 +188,7 @@ def cluster_recursive_kmeans(args, embeddings_path, work_dir):
             sys.executable, "-u", str(REPO_ROOT / "gensid" / "generate_graph_cluster_indices.py"),
             f"--labels_path={hierarchy_path}",
             f"--output_file={index_path}",
-            "--unclustered_strategy=error",
+            f"--unclustered_strategy={unclustered_strategy}",
             "--append_unique_leaf",
             f"--unique_prefix=<{ascii_lowercase[args.recursive_levels]}_{{}}>",
         ],
@@ -215,7 +234,7 @@ def export_bundle(dataset, index, interactions, interactions_json, output_dir):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dataset", choices=["Beauty", "Instruments", "Yelp"], required=True)
-    parser.add_argument("--tokenizer", type=str.lower, choices=["rqvae", "recursive_kmeans"], required=True)
+    parser.add_argument("--tokenizer", type=str.lower, choices=["rqvae", "recursive_kmeans", "recdmon"], required=True)
     parser.add_argument("--input-dir", type=Path, required=True, help="Directory with the matching item and interaction JSON files")
     parser.add_argument("--output-dir", type=Path, help="New or empty directory for the four exported files")
     parser.add_argument("--device", help="PyTorch device, defaults to CUDA when available or CPU")
@@ -224,16 +243,19 @@ def main():
     parser.add_argument("--embeddings-path", type=Path, help="Existing FLAN-T5-XL .npy matrix, sorted by numeric item ID")
     parser.add_argument("--recursive-factor", type=int, default=6)
     parser.add_argument("--recursive-levels", type=int, default=4)
+    parser.add_argument("--recursive-epochs", type=int, default=1000, help="Training epochs per RecDMoN split")
     args = parser.parse_args()
     if args.epochs < 1:
         parser.error("--epochs must be positive")
     if not 0 <= args.seed < 2**32:
         parser.error("--seed must be between 0 and 4294967295")
-    if args.tokenizer == "recursive_kmeans":
+    if args.tokenizer != "rqvae":
         if args.recursive_factor < 2:
             parser.error("--recursive-factor must be at least 2")
         if not 1 <= args.recursive_levels <= 25:
             parser.error("--recursive-levels must be between 1 and 25")
+    if args.tokenizer == "recdmon" and args.recursive_epochs < 1:
+        parser.error("--recursive-epochs must be positive")
 
     output_dir = args.output_dir or REPO_ROOT / "data" / f"{args.dataset}_{args.tokenizer}"
     if output_dir.exists() and (not output_dir.is_dir() or any(output_dir.iterdir())):
@@ -255,7 +277,7 @@ def main():
         if missing:
             raise ValueError(f"{len(missing)} interaction items are missing from the catalog, including {min(missing)!r}.")
         device = args.device
-        if device is None and (args.embeddings_path is None or args.tokenizer == "rqvae"):
+        if device is None and (args.embeddings_path is None or args.tokenizer != "recursive_kmeans"):
             import torch
 
             device = "cuda:0" if torch.cuda.is_available() else "cpu"
@@ -263,14 +285,16 @@ def main():
         embeddings_path = get_embeddings_path(args, items, item_ids, device)
         with TemporaryDirectory(prefix=f"{args.tokenizer}-") as temporary:
             work_dir = Path(temporary)
-            if args.tokenizer == "rqvae":
+            histories_path = None
+            if args.tokenizer != "recursive_kmeans":
                 cache = work_dir / "cache" / "gensid" / args.dataset
                 cache.mkdir(parents=True)
                 histories_path = cache / f"{args.dataset}.inter.json"
                 prepare_row_histories(interactions, item_ids, histories_path)
+            if args.tokenizer == "rqvae":
                 row_index = train_rqvae(args, embeddings_path, histories_path, work_dir, device)
             else:
-                row_index = cluster_recursive_kmeans(args, embeddings_path, work_dir)
+                row_index = cluster_recursive(args, embeddings_path, work_dir, device, histories_path)
             index = {item_id: row_index[str(row)] for row, item_id in enumerate(item_ids)}
         export_bundle(args.dataset, index, interactions, interactions_json, output_dir)
     except subprocess.CalledProcessError as error:
