@@ -1,0 +1,283 @@
+"""Train a tokenizer on processed dataset files and export fixed SID and IST inputs."""
+
+import argparse
+import hashlib
+import html
+import json
+import re
+import subprocess
+import sys
+from collections import Counter, defaultdict
+from pathlib import Path
+from string import ascii_lowercase
+from tempfile import TemporaryDirectory
+
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+EMBEDDING_MODEL = "google/flan-t5-xl"
+EMBEDDER = EMBEDDING_MODEL.rsplit("/", 1)[-1]
+EMBEDDING_BATCH_SIZE = 16
+FIELD_TOKEN_LIMIT = 128
+EMBEDDING_DIM = 2048
+
+
+def load_json(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def save_json(path, data):
+    with path.open("w", encoding="utf-8") as output:
+        json.dump(data, output, ensure_ascii=False)
+        output.write("\n")
+
+
+def clean_item_field(value):
+    if isinstance(value, list):
+        text = " ".join(clean_item_field(part).rstrip(".") for part in value if part is not None)
+    else:
+        text = str(value)[1:-1] if isinstance(value, dict) else str(value or "")
+        text = re.sub(r"</?\w+[^>]*>", "", html.unescape(text.strip()))
+        text = re.sub(r'["\n\r]', "", text)
+    text = text.strip()
+    if not text:
+        return ""
+    if not text.endswith("."):
+        text += "."
+    return text if len(text) < 2000 else ""
+
+
+def encode_item_embeddings(items, item_ids, device):
+    import numpy as np
+    import torch
+    from tqdm.auto import tqdm
+    from transformers import AutoTokenizer, T5EncoderModel
+
+    print(f"Encoding {len(item_ids):,} items with {EMBEDDING_MODEL}.", flush=True)
+    tokenizer = AutoTokenizer.from_pretrained(EMBEDDING_MODEL)
+    model = T5EncoderModel.from_pretrained(EMBEDDING_MODEL, torch_dtype=torch.float32).to(device)
+    model.eval()
+    texts = []
+    for item_id in item_ids:
+        fields = [clean_item_field(items[item_id].get(field)) for field in ("title", "description")]
+        texts.append([field for field in fields if field] or [""])
+
+    # Match SST's per-field encoding, including how it pads missing fields within each batch.
+    batches = []
+    with torch.inference_mode():
+        for start in tqdm(range(0, len(texts), EMBEDDING_BATCH_SIZE), desc="Embedding items"):
+            batch = texts[start : start + EMBEDDING_BATCH_SIZE]
+            pooled = []
+            for position in range(max(map(len, batch))):
+                field_texts = [fields[position] if position < len(fields) else "" for fields in batch]
+                encoded = tokenizer(
+                    field_texts, max_length=FIELD_TOKEN_LIMIT, truncation=True, padding=True, return_tensors="pt"
+                ).to(device)
+                mask = encoded.attention_mask
+                hidden = model(input_ids=encoded.input_ids, attention_mask=mask).last_hidden_state
+                pooled.append((hidden * mask.unsqueeze(-1)).sum(dim=1) / mask.sum(dim=1, keepdim=True).clamp_min(1))
+            batches.append(torch.stack(pooled).mean(dim=0).cpu().numpy())
+    return np.concatenate(batches)
+
+
+def get_embeddings_path(args, items, item_ids, device):
+    import numpy as np
+
+    if args.embeddings_path is not None:
+        path = args.embeddings_path.resolve()
+    else:
+        catalog_digest = hashlib.sha256(json.dumps(items, sort_keys=True).encode()).hexdigest()
+        cache_dir = REPO_ROOT / "cache" / "sid_inputs" / args.dataset
+        name = f"{EMBEDDER}-fields{FIELD_TOKEN_LIMIT}-batch{EMBEDDING_BATCH_SIZE}-{catalog_digest}.npy"
+        path = cache_dir / name
+        if not path.is_file():
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            with TemporaryDirectory(dir=cache_dir) as staging:
+                temporary = Path(staging) / name
+                np.save(temporary, encode_item_embeddings(items, item_ids, device))
+                temporary.replace(path)
+
+    embeddings = np.load(path, mmap_mode="r", allow_pickle=False)
+    expected_shape = (len(item_ids), EMBEDDING_DIM)
+    if embeddings.shape != expected_shape or embeddings.dtype != np.float32 or not np.isfinite(embeddings).all():
+        raise ValueError(f"{path} must contain a finite float32 array of shape {expected_shape}.")
+    print(f"Using item embeddings from {path}.", flush=True)
+    return path
+
+
+def prepare_row_histories(interactions, item_ids, path):
+    # The tokenizer entry points use embedding row numbers as item IDs.
+    item_to_row = {item_id: row for row, item_id in enumerate(item_ids)}
+    row_histories = {
+        user: [item_to_row[str(item)] for item in history]
+        for user, history in interactions.items()
+    }
+    save_json(path, row_histories)
+
+
+def train_rqvae(args, embeddings_path, histories_path, work_dir, device):
+    cache = histories_path.parent
+    (cache / f"{args.dataset}.emb-{EMBEDDER}-td.npy").symlink_to(embeddings_path)
+
+    # The repository's RQ-VAE uses the first n-2 events in each history for fitting.
+    subprocess.run(
+        [
+            sys.executable, "-u", str(REPO_ROOT / "main_gensid.py"),
+            f"--root_path={work_dir}",
+            f"--dataset={args.dataset}",
+            f"--embedder={EMBEDDER}",
+            "--saved_model_dir=rqvae",
+            f"--device={device}",
+            f"--global_seed={args.seed}",
+            f"--epochs={args.epochs}",
+            "--num_workers=0",
+            "--eval_step=100",
+            "--num_emb_list", "256", "256", "256", "256",
+            "--layers", "512", "256", "128", "64",
+            "--quant_loss_weight=0.25",
+            "--alpha=0.0",
+            "--beta=0.0",
+            "--disable_cf_loss",
+        ],
+        cwd=REPO_ROOT,
+        check=True,
+    )
+    return load_json(cache / f"{args.dataset}.index.rqvae.json")
+
+
+def cluster_recursive_kmeans(args, embeddings_path, work_dir):
+    hierarchy_path = work_dir / "graph_hierarchy_labels.json"
+    index_path = work_dir / "index.json"
+    subprocess.run(
+        [
+            sys.executable, "-u", str(REPO_ROOT / "gensid" / "hierarchical_mincut_clustering.py"),
+            "--method=recursive_kmeans",
+            "--graph_embedding_method=semantic",
+            f"--embeddings_path={embeddings_path}",
+            "--embedding_only",
+            f"--recursive_factor={args.recursive_factor}",
+            f"--recursive_levels={args.recursive_levels}",
+            f"--seed={args.seed}",
+            "--device=cpu",
+            f"--output_dir={work_dir}",
+        ],
+        cwd=REPO_ROOT,
+        check=True,
+    )
+    # Use the next positional token for the item's rank among items sharing the same path.
+    subprocess.run(
+        [
+            sys.executable, "-u", str(REPO_ROOT / "gensid" / "generate_graph_cluster_indices.py"),
+            f"--labels_path={hierarchy_path}",
+            f"--output_file={index_path}",
+            "--unclustered_strategy=error",
+            "--append_unique_leaf",
+            f"--unique_prefix=<{ascii_lowercase[args.recursive_levels]}_{{}}>",
+        ],
+        cwd=REPO_ROOT,
+        check=True,
+    )
+    return load_json(index_path)
+
+
+def export_bundle(dataset, index, interactions, interactions_json, output_dir):
+    item_to_sid = {item: "".join(tokens) for item, tokens in index.items()}
+    counts = Counter(str(item) for history in interactions.values() for item in history)
+    sid_to_pid = defaultdict(list)
+    for item, sid in item_to_sid.items():
+        sid_to_pid[sid].append({"pid": item, "count": counts[item]})
+    for candidates in sid_to_pid.values():
+        candidates.sort(key=lambda entry: (-entry["count"], int(entry["pid"])))
+
+    train_data = []
+    for user, items in interactions.items():
+        if len(items) < 4:
+            continue
+        target = str(items[-3])
+        train_data.append({
+            "text": "".join(item_to_sid[str(item)] for item in items[:-3]),
+            "sid_ground_truth": [item_to_sid[target]],
+            "pid_ground_truth": [target],
+            "user_id": user,
+        })
+
+    output_dir.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=output_dir.parent, prefix=".sid-inputs-") as staging:
+        bundle = Path(staging) / "bundle"
+        bundle.mkdir()
+        save_json(bundle / f"{dataset}.index.json", index)
+        (bundle / f"{dataset}.inter.json").write_bytes(interactions_json)
+        save_json(bundle / f"{dataset}.sid2pid.json", sid_to_pid)
+        save_json(bundle / "train_data.json", train_data)
+        bundle.rename(output_dir)
+    print(f"Wrote {len(index):,} item SIDs and {len(train_data):,} IST training rows to {output_dir}.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dataset", choices=["Beauty", "Instruments", "Yelp"], required=True)
+    parser.add_argument("--tokenizer", type=str.lower, choices=["rqvae", "recursive_kmeans"], required=True)
+    parser.add_argument("--input-dir", type=Path, required=True, help="Directory with the matching item and interaction JSON files")
+    parser.add_argument("--output-dir", type=Path, help="New or empty directory for the four exported files")
+    parser.add_argument("--device", help="PyTorch device, defaults to CUDA when available or CPU")
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--epochs", type=int, default=20000)
+    parser.add_argument("--embeddings-path", type=Path, help="Existing FLAN-T5-XL .npy matrix, sorted by numeric item ID")
+    parser.add_argument("--recursive-factor", type=int, default=6)
+    parser.add_argument("--recursive-levels", type=int, default=4)
+    args = parser.parse_args()
+    if args.epochs < 1:
+        parser.error("--epochs must be positive")
+    if not 0 <= args.seed < 2**32:
+        parser.error("--seed must be between 0 and 4294967295")
+    if args.tokenizer == "recursive_kmeans":
+        if args.recursive_factor < 2:
+            parser.error("--recursive-factor must be at least 2")
+        if not 1 <= args.recursive_levels <= 25:
+            parser.error("--recursive-levels must be between 1 and 25")
+
+    output_dir = args.output_dir or REPO_ROOT / "data" / f"{args.dataset}_{args.tokenizer}"
+    if output_dir.exists() and (not output_dir.is_dir() or any(output_dir.iterdir())):
+        parser.error(f"output directory must be new or empty: {output_dir}")
+
+    items_path = args.input_dir / f"{args.dataset}.item.json"
+    interactions_path = args.input_dir / f"{args.dataset}.inter.json"
+    try:
+        items = load_json(items_path)
+        interactions_json = interactions_path.read_bytes()
+        interactions = json.loads(interactions_json)
+        if not isinstance(items, dict) or not all(isinstance(metadata, dict) for metadata in items.values()):
+            raise ValueError("Catalog JSON must map item IDs to metadata objects.")
+        if not isinstance(interactions, dict) or not all(isinstance(history, list) for history in interactions.values()):
+            raise ValueError("Interaction JSON must map user IDs to lists of item IDs.")
+        if not items or any(not item.isdecimal() or str(int(item)) != item for item in items):
+            raise ValueError("Catalog keys must be canonical nonnegative integer strings.")
+        missing = {str(item) for history in interactions.values() for item in history} - items.keys()
+        if missing:
+            raise ValueError(f"{len(missing)} interaction items are missing from the catalog, including {min(missing)!r}.")
+        device = args.device
+        if device is None and (args.embeddings_path is None or args.tokenizer == "rqvae"):
+            import torch
+
+            device = "cuda:0" if torch.cuda.is_available() else "cpu"
+        item_ids = sorted(items, key=int)
+        embeddings_path = get_embeddings_path(args, items, item_ids, device)
+        with TemporaryDirectory(prefix=f"{args.tokenizer}-") as temporary:
+            work_dir = Path(temporary)
+            if args.tokenizer == "rqvae":
+                cache = work_dir / "cache" / "gensid" / args.dataset
+                cache.mkdir(parents=True)
+                histories_path = cache / f"{args.dataset}.inter.json"
+                prepare_row_histories(interactions, item_ids, histories_path)
+                row_index = train_rqvae(args, embeddings_path, histories_path, work_dir, device)
+            else:
+                row_index = cluster_recursive_kmeans(args, embeddings_path, work_dir)
+            index = {item_id: row_index[str(row)] for row, item_id in enumerate(item_ids)}
+        export_bundle(args.dataset, index, interactions, interactions_json, output_dir)
+    except subprocess.CalledProcessError as error:
+        parser.exit(1, f"{Path(error.cmd[2]).name} failed with exit status {error.returncode}.\n")
+    except (OSError, ValueError) as error:
+        parser.exit(1, f"Could not generate SID inputs: {error}\n")
+
+
+if __name__ == "__main__":
+    main()

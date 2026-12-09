@@ -21,6 +21,43 @@ The pinned PyTorch CUDA 12.6 build supports NVIDIA V100 GPUs (compute capability
 7.0). On a machine without a compatible NVIDIA GPU, install the CPU-only PyTorch
 build instead of using the CUDA wheel index above.
 
+## Exporting SID inputs for fixed SID and IST
+
+The exporter supports the processed `Beauty`, `Instruments`, and `Yelp` datasets.
+Put the matching `<dataset>.item.json` and `<dataset>.inter.json` in
+`data/<dataset>/`. For example, to train Beauty:
+
+```shell
+python scripts/generate_sid_inputs.py --dataset Beauty --tokenizer rqvae \
+  --input-dir data/Beauty
+```
+
+The SID exporter uses `google/flan-t5-xl` with the SST TIGER-KM embedding
+recipe. It encodes titles and descriptions separately with a 128-token cap
+per field, mean-pools the non-padding token states, and averages the field
+vectors. It exports
+`<dataset>.index.json`, `<dataset>.inter.json`, `<dataset>.sid2pid.json`, and
+`train_data.json` to `data/<dataset>_<tokenizer>/`, for example `data/Beauty_rqvae/`.
+The reverse mapping counts
+full histories. The IST corpus uses histories with at least four events and
+holds out each user's last two interactions. Use `--output-dir` for a
+different destination or `--epochs` to override the 20,000-epoch default.
+
+To generate SIDs with recursive K-means on the same embeddings, run:
+
+```shell
+python scripts/generate_sid_inputs.py --dataset Beauty --tokenizer recursive_kmeans \
+  --input-dir data/Beauty
+```
+
+This clusters the full catalog by content and writes the four files to
+`data/Beauty_recursive_kmeans/`. The default is four levels with up to six
+children per cluster, followed by a fifth token that distinguishes items with
+the same cluster path. Change the tree with `--recursive-levels` and
+`--recursive-factor`. Both tokenizers reuse embeddings cached under
+`cache/sid_inputs/<dataset>/`. Use `--embeddings-path` to supply a precomputed
+FLAN-T5-XL float32 `.npy` matrix in ascending numeric item ID order.
+
 ## Reproducing Experiments
 
 The MIND dataset requires signing Microsoft's license terms, and Yelp 2018 is only available via Kaggle. Download both manually and place them under `cache/{dataset}/raw/`. The dataset classes handle processing the raw files.

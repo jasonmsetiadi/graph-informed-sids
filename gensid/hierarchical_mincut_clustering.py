@@ -2,7 +2,8 @@
 """
 Hierarchical graph clustering for graph-aware SID / RQ-VAE supervision.
 
-Graph input is built only through graph_utils.InteractionGraphBuilder.
+Graph input is built through graph_utils.InteractionGraphBuilder. Recursive
+K-means can also cluster the complete item embedding matrix directly.
 
 Methods:
   - stacked_dmon: explicit dense stacked DMoN hierarchy with --cluster_sizes fine->coarse.
@@ -1352,6 +1353,7 @@ def parse_args() -> argparse.Namespace:
 
     src = parser.add_mutually_exclusive_group(required=True)
     src.add_argument("--interactions_path", type=str, default=None)
+    src.add_argument("--embedding_only", action="store_true", help="Cluster all item embeddings with semantic recursive K-means")
     parser.add_argument("--graph_builder_dump_path", type=str, default=None)
 
     parser.add_argument("--embeddings_path", type=str, required=True)
@@ -1548,15 +1550,26 @@ def main() -> None:
     graph_building_kwargs = json.loads(args.graph_building_kwargs)
     device = torch.device(args.device if torch.cuda.is_available() else "cpu")
 
-    x_graph, edge_index, edge_weight, item_ids, raw_embeddings, builder = build_graph_from_builder(
-        embeddings_path=args.embeddings_path,
-        interactions_path=args.interactions_path,
-        graph_builder_dump_path=args.graph_builder_dump_path,
-        graph_type=args.graph_type,
-        graph_building_kwargs=graph_building_kwargs,
-        make_undirected=not args.directed,
-        skip_n_last=args.skip_n_last,
-    )
+    if args.embedding_only:
+        if args.method != "recursive_kmeans" or args.graph_embedding_method != "semantic":
+            raise ValueError("--embedding_only requires recursive_kmeans with semantic embeddings")
+        raw_embeddings = np.load(args.embeddings_path)
+        if raw_embeddings.ndim != 2 or raw_embeddings.shape[0] == 0:
+            raise ValueError("Expected a nonempty item embedding matrix")
+        x_graph = torch.as_tensor(raw_embeddings, dtype=torch.float32)
+        item_ids = np.arange(len(raw_embeddings), dtype=np.int64)
+        edge_index = torch.empty((2, 0), dtype=torch.long)
+        edge_weight = None
+    else:
+        x_graph, edge_index, edge_weight, item_ids, raw_embeddings, _ = build_graph_from_builder(
+            embeddings_path=args.embeddings_path,
+            interactions_path=args.interactions_path,
+            graph_builder_dump_path=args.graph_builder_dump_path,
+            graph_type=args.graph_type,
+            graph_building_kwargs=graph_building_kwargs,
+            make_undirected=not args.directed,
+            skip_n_last=args.skip_n_last,
+        )
     args.input_has_edge_weight = edge_weight is not None
 
     print(f"Method: {args.method}")
@@ -1592,6 +1605,7 @@ def main() -> None:
         item_ids=item_ids,
         raw_embeddings=raw_embeddings,
         edge_index=edge_index,
+        metadata_extra={"graph_source": None, "skip_n_last": None} if args.embedding_only else None,
         history=history,
         artifacts=artifacts,
     )
