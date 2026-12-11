@@ -88,6 +88,22 @@ from being a prefix of a longer SID. The standard SST builders expect
 fixed-length base SIDs, so downstream consumers of adaptive exports need to
 support variable-length item IDs.
 
+To combine adaptive branching and depth for RecDMoN, run:
+
+```shell
+python scripts/generate_sid_inputs.py --dataset Beauty --tokenizer recdmon \
+  --input-dir data/Beauty --adaptive-branching --adaptive-leaf-size 5 \
+  --output-dir data/Beauty_recdmon_varlen
+```
+
+RecDMoN tests candidate child counts from 2 to `--recursive-factor` (10 by
+default), excluding the trivial one-child-per-item split. It picks the
+candidate with the highest positive modularity gain. Exact ties favor the
+smaller child count, and screening continues through the full range. The default
+screening budget is 50 epochs per candidate, capped by `--recursive-epochs`. Use
+`--branch-selection-epochs` to change it. When no candidate improves
+modularity, the branch stops even if it has more than five items.
+
 ## Reproducing Experiments
 
 The MIND dataset requires signing Microsoft's license terms, and Yelp 2018 is only available via Kaggle. Download both manually and place them under `cache/{dataset}/raw/`. The dataset classes handle processing the raw files.

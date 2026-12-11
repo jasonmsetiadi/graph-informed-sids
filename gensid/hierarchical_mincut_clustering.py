@@ -355,6 +355,9 @@ def save_outputs(
             else:
                 metadata["adaptive_leaf_size"] = args.adaptive_leaf_size
                 metadata["natural_depth"] = len(graph_labels_coarse_to_fine)
+            if args.adaptive_branching:
+                metadata["adaptive_branching"] = True
+                metadata["branch_selection_epochs"] = min(args.branch_selection_epochs, args.recursive_epochs)
         if args.method == "recursive_spectral":
             metadata.update(
                 {
@@ -843,42 +846,56 @@ def neural_cluster_subset(
         return np.zeros((n,), dtype=np.int64), []
     if n <= k:
         return np.arange(n, dtype=np.int64), []
+    if method != "recursive_dmon":
+        raise ValueError(f"Unknown neural recursive method: {method}")
+    x_sub, adj = local_dmon_inputs(x_all, A[subset][:, subset], subset, args, device)
+    return fit_dmon_split(x_sub, adj, k, args, args.recursive_epochs)
+
+
+def local_dmon_inputs(
+    x_all: torch.Tensor,
+    adjacency: sp.spmatrix,
+    subset: np.ndarray,
+    args: argparse.Namespace,
+    device: torch.device,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    n = len(subset)
     if n > args.max_dense_nodes:
         raise ValueError(
-            f"Recursive {method} local subset has {n} nodes, above --max_dense_nodes={args.max_dense_nodes}."
+            f"Recursive DMoN local subset has {n} nodes, above --max_dense_nodes={args.max_dense_nodes}."
         )
-
-    A_sub_np = A[subset][:, subset].astype(np.float32).toarray()
     x_sub = x_all[torch.as_tensor(subset, dtype=torch.long)].to(device)
-    adj = torch.as_tensor(A_sub_np, dtype=torch.float32, device=device)
+    adj = torch.as_tensor(adjacency.astype(np.float32).toarray(), dtype=torch.float32, device=device)
+    return x_sub, adj
 
-    model = LocalAssignNet(x_sub.size(1), args.assign_hidden_dim, k, args.dropout).to(device)
+
+def fit_dmon_split(
+    x_sub: torch.Tensor, adj: torch.Tensor, k: int, args: argparse.Namespace, epochs: int,
+) -> Tuple[np.ndarray, List[Dict[str, float]]]:
+    model = LocalAssignNet(x_sub.size(1), args.assign_hidden_dim, k, args.dropout).to(x_sub.device)
     opt = torch.optim.Adam(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     history = []
 
-    for epoch in range(1, args.recursive_epochs + 1):
+    for epoch in range(1, epochs + 1):
         model.train()
         opt.zero_grad()
         logits = model(x_sub)
-        if method == "recursive_dmon":
-            loss, metrics = dense_dmon_local_loss(
-                adj=adj,
-                logits=logits,
-                balance_weight=args.dmon_balance_weight,
-                entropy_weight=args.dmon_entropy_weight,
-            )
-        else:
-            raise ValueError(f"Unknown neural recursive method: {method}")
+        loss, metrics = dense_dmon_local_loss(
+            adj=adj,
+            logits=logits,
+            balance_weight=args.dmon_balance_weight,
+            entropy_weight=args.dmon_entropy_weight,
+        )
 
         if torch.isnan(loss):
-            raise ValueError(f"NaN loss in {method} local split")
+            raise ValueError("NaN loss in recursive_dmon local split")
         loss.backward()
         if args.grad_clip is not None:
             nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
         opt.step()
 
-        if epoch == 1 or epoch == args.recursive_epochs:
-            row = {"epoch": float(epoch), "loss": float(loss.item()), "subset_size": float(n), "k": float(k)}
+        if epoch == 1 or epoch == epochs:
+            row = {"epoch": float(epoch), "loss": float(loss.item()), "subset_size": float(x_sub.size(0)), "k": float(k)}
             row.update({name: float(value.item()) for name, value in metrics.items()})
             history.append(row)
 
@@ -886,6 +903,59 @@ def neural_cluster_subset(
     with torch.no_grad():
         labels = model(x_sub).argmax(dim=-1).cpu().numpy().astype(np.int64)
     return labels, history
+
+
+def adaptive_dmon_split(
+    x: torch.Tensor,
+    adjacency: sp.csr_matrix,
+    subset: np.ndarray,
+    factor: int,
+    args: argparse.Namespace,
+    device: torch.device,
+    seed: int,
+) -> Tuple[np.ndarray, List[Dict[str, float]]]:
+    """Screen candidate branch counts on the induced graph's hard modularity."""
+    n = len(subset)
+    upper = min(factor, n - 1)
+    edges = adjacency[subset][:, subset].tocoo()
+    degrees = np.asarray(edges.sum(axis=1)).ravel()
+    total_weight = degrees.sum()
+    if upper < 2 or total_weight <= 0:
+        return np.zeros(n, dtype=np.int64), []
+
+    def modularity_gain(labels: np.ndarray) -> float:
+        if labels.min() == labels.max():
+            return 0.0
+        volume = np.bincount(labels, weights=degrees) / total_weight
+        within = labels[edges.row] == labels[edges.col]
+        return float(edges.data[within].sum() / total_weight - np.square(volume).sum())
+
+    x_sub, adj = local_dmon_inputs(x, edges, subset, args, device)
+    screening_epochs = min(args.branch_selection_epochs, args.recursive_epochs)
+    best_gain = 0.0  # The unsplit parent has zero modularity on its induced graph.
+    best_k = 1
+    best_labels = np.zeros(n, dtype=np.int64)
+    history = []
+    for k in range(2, upper + 1):
+        torch.manual_seed(seed + k * 100_003)
+        labels, _ = fit_dmon_split(x_sub, adj, k, args, screening_epochs)
+        gain = modularity_gain(labels)
+        history.append({"candidate_k": k, "candidate_modularity_gain": gain})
+        # Candidates are ordered by k, so an exact tie keeps the smaller split.
+        if gain > best_gain:
+            best_k, best_gain, best_labels = k, gain, labels
+
+    if best_k > 1 and screening_epochs < args.recursive_epochs:
+        torch.manual_seed(seed + best_k * 100_003)
+        labels, _ = fit_dmon_split(x_sub, adj, best_k, args, args.recursive_epochs)
+        gain = modularity_gain(labels)
+        if gain > best_gain:
+            best_gain, best_labels = gain, labels
+
+    children = len(np.unique(best_labels))
+    history.append({"selected_k": best_k, "selected_children": children, "modularity_gain": best_gain})
+    print(f"DMoN split for {n} items: selected k={best_k}, children={children}, gain={best_gain:.6g}")
+    return best_labels, history
 
 
 # -----------------------------------------------------------------------------
@@ -988,6 +1058,10 @@ def recursive_hierarchy(
                     seed=rng_seed + level * 1009 + int(parent),
                 )
                 local_history = []
+            elif args.adaptive_branching:
+                local, local_history = adaptive_dmon_split(
+                    x, A, subset, factor, args, device, rng_seed + level * 1009 + int(parent),
+                )
             else:
                 local, local_history = neural_cluster_subset(
                     method=method,
@@ -999,6 +1073,9 @@ def recursive_hierarchy(
                     device=device,
                 )
 
+            for row in local_history:
+                history.append({**row, "level": float(level), "parent": float(parent)})
+
             local_ids = np.unique(local).tolist()
             # A successful adaptive split makes every child strictly smaller than its parent.
             if adaptive_leaf_size is not None and level > 1 and len(local_ids) <= 1:
@@ -1007,12 +1084,6 @@ def recursive_hierarchy(
                 mask = local == local_id
                 new_labels[subset[mask]] = next_cluster_id
                 next_cluster_id += 1
-
-            for row in local_history:
-                row = dict(row)
-                row["level"] = float(level)
-                row["parent"] = float(parent)
-                history.append(row)
 
         if adaptive_leaf_size is not None and next_cluster_id == 0:
             break
@@ -1394,10 +1465,12 @@ def parse_args() -> argparse.Namespace:
     )
 
     # Recursive hierarchy.
-    parser.add_argument("--recursive_factor", type=int, default=4)
+    parser.add_argument("--recursive_factor", type=int, help="Maximum children per split (default: 4, or 10 with adaptive branching)")
     parser.add_argument("--recursive_levels", type=int, default=2, help="Number of levels for fixed-depth clustering")
     parser.add_argument("--recursive_epochs", type=int, default=100)
     parser.add_argument("--adaptive_leaf_size", type=int, help="Stop splitting branches at or below this item count")
+    parser.add_argument("--adaptive_branching", action="store_true", help="Select RecDMoN branch counts by modularity")
+    parser.add_argument("--branch_selection_epochs", type=int, default=50, help="Screening epochs per RecDMoN candidate")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
         "--spectral_embedding_method",
@@ -1569,10 +1642,16 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    if args.recursive_factor is None:
+        args.recursive_factor = 10 if args.adaptive_branching else 4
     if args.adaptive_leaf_size is not None and (
         args.adaptive_leaf_size < 1 or args.method not in {"recursive_kmeans", "recursive_dmon"}
     ):
         raise ValueError("--adaptive_leaf_size must be positive and requires recursive_kmeans or recursive_dmon")
+    if args.adaptive_branching and (
+        args.method != "recursive_dmon" or min(args.branch_selection_epochs, args.recursive_epochs) < 1
+    ):
+        raise ValueError("--adaptive_branching requires recursive_dmon and positive screening and training epochs")
     graph_building_kwargs = json.loads(args.graph_building_kwargs)
     device = torch.device(args.device if torch.cuda.is_available() else "cpu")
     if args.method == "recursive_dmon":
