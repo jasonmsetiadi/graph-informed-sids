@@ -72,6 +72,22 @@ training epochs per split. Use `--recursive-factor`, `--recursive-levels`, or
 graph share a reserved cluster path and receive distinct final tokens. The
 four files are written to `data/Beauty_recdmon/`.
 
+For either recursive tokenizer, pass `--adaptive-leaf-size N` to stop a branch
+when it contains at most `N` items or a split produces a single child.
+`--recursive-levels` applies to fixed-depth runs. For example:
+
+```shell
+python scripts/generate_sid_inputs.py --dataset Beauty --tokenizer recdmon \
+  --input-dir data/Beauty --adaptive-leaf-size 5 \
+  --output-dir data/Beauty_recdmon_adaptive
+```
+
+Adaptive runs write the same four JSON files with variable-length SIDs. Each
+SID ends with a token that distinguishes it from other items and prevents it
+from being a prefix of a longer SID. The standard SST builders expect
+fixed-length base SIDs, so downstream consumers of adaptive exports need to
+support variable-length item IDs.
+
 ## Reproducing Experiments
 
 The MIND dataset requires signing Microsoft's license terms, and Yelp 2018 is only available via Kaggle. Download both manually and place them under `cache/{dataset}/raw/`. The dataset classes handle processing the raw files.

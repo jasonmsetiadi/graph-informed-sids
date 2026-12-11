@@ -169,28 +169,33 @@ def cluster_recursive(args, embeddings_path, work_dir, device, histories_path=No
             "--device=cpu",
         ]
         unclustered_strategy = "error"
+    if args.adaptive_leaf_size is None:
+        cluster_args.append(f"--recursive_levels={args.recursive_levels}")
+    else:
+        cluster_args.append(f"--adaptive_leaf_size={args.adaptive_leaf_size}")
     subprocess.run(
         [
             sys.executable, "-u", str(REPO_ROOT / "gensid" / "hierarchical_mincut_clustering.py"),
             *cluster_args,
             f"--embeddings_path={embeddings_path}",
             f"--recursive_factor={args.recursive_factor}",
-            f"--recursive_levels={args.recursive_levels}",
             f"--seed={args.seed}",
             f"--output_dir={work_dir}",
         ],
         cwd=REPO_ROOT,
         check=True,
     )
-    # Use the next positional token for the item's rank among items sharing the same path.
+    if args.adaptive_leaf_size is None:
+        index_args = ["--append_unique_leaf", f"--unique_prefix=<{ascii_lowercase[args.recursive_levels]}_{{}}>"]
+    else:
+        index_args = ["--adaptive_depth"]
     subprocess.run(
         [
             sys.executable, "-u", str(REPO_ROOT / "gensid" / "generate_graph_cluster_indices.py"),
             f"--labels_path={hierarchy_path}",
             f"--output_file={index_path}",
             f"--unclustered_strategy={unclustered_strategy}",
-            "--append_unique_leaf",
-            f"--unique_prefix=<{ascii_lowercase[args.recursive_levels]}_{{}}>",
+            *index_args,
         ],
         cwd=REPO_ROOT,
         check=True,
@@ -242,8 +247,9 @@ def main():
     parser.add_argument("--epochs", type=int, default=20000)
     parser.add_argument("--embeddings-path", type=Path, help="Existing FLAN-T5-XL .npy matrix, sorted by numeric item ID")
     parser.add_argument("--recursive-factor", type=int, default=6)
-    parser.add_argument("--recursive-levels", type=int, default=4)
+    parser.add_argument("--recursive-levels", type=int, default=4, help="Number of levels for fixed-depth clustering")
     parser.add_argument("--recursive-epochs", type=int, default=1000, help="Training epochs per RecDMoN split")
+    parser.add_argument("--adaptive-leaf-size", type=int, help="Stop recursive branches at or below this item count")
     args = parser.parse_args()
     if args.epochs < 1:
         parser.error("--epochs must be positive")
@@ -252,10 +258,12 @@ def main():
     if args.tokenizer != "rqvae":
         if args.recursive_factor < 2:
             parser.error("--recursive-factor must be at least 2")
-        if not 1 <= args.recursive_levels <= 25:
+        if args.adaptive_leaf_size is None and not 1 <= args.recursive_levels <= 25:
             parser.error("--recursive-levels must be between 1 and 25")
     if args.tokenizer == "recdmon" and args.recursive_epochs < 1:
         parser.error("--recursive-epochs must be positive")
+    if args.adaptive_leaf_size is not None and (args.adaptive_leaf_size < 1 or args.tokenizer == "rqvae"):
+        parser.error("--adaptive-leaf-size must be positive and requires recursive_kmeans or recdmon")
 
     output_dir = args.output_dir or REPO_ROOT / "data" / f"{args.dataset}_{args.tokenizer}"
     if output_dir.exists() and (not output_dir.is_dir() or any(output_dir.iterdir())):

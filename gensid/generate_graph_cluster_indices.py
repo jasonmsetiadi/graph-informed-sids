@@ -226,6 +226,33 @@ def build_codes(
     return codes
 
 
+def build_adaptive_codes(labels, prefixes, unclustered_strategy):
+    """Turn each item's observed cluster path into a prefix-free SID."""
+    if not labels or len(prefixes) < len(labels) + 1:
+        raise ValueError("Adaptive SIDs need a token prefix for each level and one extra position.")
+
+    next_ids = [int(level.max(initial=-1)) + 1 for level in labels] + [0]
+    paths = defaultdict(list)
+    for item_id, path in enumerate(zip(*labels)):
+        active = tuple(int(cluster) for cluster in path if cluster >= 0)
+        if any(cluster < 0 for cluster in path[:len(active)]):
+            raise ValueError(f"Item {item_id} has a gap in its cluster path.")
+        if not active:
+            if unclustered_strategy != "shared":
+                raise ValueError(f"Item {item_id} has no cluster path.")
+            active = (next_ids[0],)
+        paths[active].append(item_id)
+
+    codes = {}
+    for path, item_ids in paths.items():
+        tokens = [prefixes[level].format(cluster) for level, cluster in enumerate(path)]
+        # Place final tokens above all cluster IDs at this position.
+        for rank, item_id in enumerate(item_ids):
+            terminal = prefixes[len(path)].format(next_ids[len(path)] + rank)
+            codes[str(item_id)] = tokens + [terminal]
+    return codes
+
+
 def collision_stats(codes: dict[str, list[str]]) -> dict[str, Any]:
     paths = [tuple(v) for v in codes.values()]
     c = Counter(paths)
@@ -260,6 +287,7 @@ def parse_args():
         help="Append final per-path rank token so full SID is unique even if leaf clusters contain multiple items.",
     )
     p.add_argument("--unique_prefix", default="<z_{}>", help="Format for appended uniqueness token.")
+    p.add_argument("--adaptive_depth", action="store_true", help="Trim stopped paths and append a positional final token.")
     p.add_argument("--stats_file", default=None, help="Optional path to save stats JSON. Default: output_file + '.stats.json'.")
     return p.parse_args()
 
@@ -277,15 +305,19 @@ def main():
     if args.reindex_contiguous:
         labels, remap_maps = make_contiguous_per_level(labels, keep_negative=True)
 
-    prefixes = args.prefixes if args.prefixes is not None else make_default_prefixes(len(labels))
-
-    codes = build_codes(
-        labels=labels,
-        prefixes=prefixes,
-        unclustered_strategy=args.unclustered_strategy,
-        append_unique_leaf=args.append_unique_leaf,
-        unique_prefix=args.unique_prefix,
-    )
+    prefixes = args.prefixes
+    if prefixes is None:
+        prefixes = make_default_prefixes(len(labels) + int(args.adaptive_depth))
+    if args.adaptive_depth:
+        codes = build_adaptive_codes(labels, prefixes, args.unclustered_strategy)
+    else:
+        codes = build_codes(
+            labels=labels,
+            prefixes=prefixes,
+            unclustered_strategy=args.unclustered_strategy,
+            append_unique_leaf=args.append_unique_leaf,
+            unique_prefix=args.unique_prefix,
+        )
 
     os.makedirs(os.path.dirname(args.output_file) or ".", exist_ok=True)
     with open(args.output_file, "w") as f:
@@ -298,7 +330,7 @@ def main():
             "label_group": args.label_group,
             "levels": level_names,
             "num_levels": len(level_names),
-            "append_unique_leaf": bool(args.append_unique_leaf),
+            "append_unique_leaf": args.append_unique_leaf or args.adaptive_depth,
             "unclustered_strategy": args.unclustered_strategy,
             "level_cluster_counts_excluding_minus1": {
                 name: int(len(set(map(int, arr[arr >= 0])))) for name, arr in zip(level_names, labels)

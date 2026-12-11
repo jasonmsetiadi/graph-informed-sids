@@ -24,6 +24,8 @@ This creates coarse-to-fine partitions with target cluster counts roughly:
 
 Each parent cluster is split into up to F child clusters. Small parents with fewer
 than F nodes are split into singleton-like clusters as needed.
+With --adaptive_leaf_size, recursive K-means and DMoN stop each branch at the
+specified size or when a split produces no new branches.
 
 For recursive Leiden, each parent is instead split at a stable resolution selected
 from a log-spaced scan. The number of children and hierarchy depth are determined
@@ -47,6 +49,7 @@ from __future__ import annotations
 import argparse
 import json
 from dataclasses import dataclass
+from itertools import count
 from pathlib import Path
 from typing import Any, Dict, List, Sequence, Tuple
 
@@ -347,7 +350,11 @@ def save_outputs(
             metadata["natural_depth"] = int(len(graph_labels_coarse_to_fine))
         else:
             metadata["recursive_factor"] = int(args.recursive_factor)
-            metadata["recursive_levels"] = int(args.recursive_levels)
+            if args.adaptive_leaf_size is None:
+                metadata["recursive_levels"] = int(args.recursive_levels)
+            else:
+                metadata["adaptive_leaf_size"] = args.adaptive_leaf_size
+                metadata["natural_depth"] = len(graph_labels_coarse_to_fine)
         if args.method == "recursive_spectral":
             metadata.update(
                 {
@@ -898,7 +905,8 @@ def recursive_hierarchy(
 ) -> Tuple[List[np.ndarray], List[Dict[str, float]]]:
     if factor < 2:
         raise ValueError("--recursive_factor must be >= 2")
-    if levels < 1:
+    adaptive_leaf_size = args.adaptive_leaf_size
+    if adaptive_leaf_size is None and levels < 1:
         raise ValueError("--recursive_levels must be >= 1")
 
     n = x.size(0)
@@ -947,8 +955,8 @@ def recursive_hierarchy(
     history: List[Dict[str, float]] = []
 
     rng_seed = int(args.seed)
-
-    for level in range(1, levels + 1):
+    level_numbers = range(1, levels + 1) if adaptive_leaf_size is None else count(1)
+    for level in level_numbers:
         new_labels = np.full(n, -1, dtype=np.int64)
         next_cluster_id = 0
         parents = [p for p in np.unique(parent_labels).tolist() if p >= 0]
@@ -957,7 +965,12 @@ def recursive_hierarchy(
             subset = np.where(parent_labels == parent)[0].astype(np.int64)
             k = min(factor, len(subset))
 
-            if method == "recursive_spectral":
+            if adaptive_leaf_size is not None and len(subset) <= adaptive_leaf_size:
+                if level > 1:
+                    continue
+                local = np.zeros(len(subset), dtype=np.int64)
+                local_history = []
+            elif method == "recursive_spectral":
                 local = spectral_cluster_subset(
                     A=A,
                     A_embedding=A_embedding,
@@ -986,7 +999,11 @@ def recursive_hierarchy(
                     device=device,
                 )
 
-            for local_id in sorted(np.unique(local).tolist()):
+            local_ids = np.unique(local).tolist()
+            # A successful adaptive split makes every child strictly smaller than its parent.
+            if adaptive_leaf_size is not None and level > 1 and len(local_ids) <= 1:
+                continue
+            for local_id in local_ids:
                 mask = local == local_id
                 new_labels[subset[mask]] = next_cluster_id
                 next_cluster_id += 1
@@ -997,10 +1014,14 @@ def recursive_hierarchy(
                 row["parent"] = float(parent)
                 history.append(row)
 
+        if adaptive_leaf_size is not None and next_cluster_id == 0:
+            break
         new_labels = relabel_compact(new_labels)
         hierarchy.append(new_labels)
         parent_labels = new_labels
         print(f"recursive level {level}: clusters={len(np.unique(new_labels[new_labels >= 0]))}")
+        if adaptive_leaf_size is not None and level == 1 and next_cluster_id == 1:
+            break
 
     return hierarchy, history
 
@@ -1374,8 +1395,9 @@ def parse_args() -> argparse.Namespace:
 
     # Recursive hierarchy.
     parser.add_argument("--recursive_factor", type=int, default=4)
-    parser.add_argument("--recursive_levels", type=int, default=2)
+    parser.add_argument("--recursive_levels", type=int, default=2, help="Number of levels for fixed-depth clustering")
     parser.add_argument("--recursive_epochs", type=int, default=100)
+    parser.add_argument("--adaptive_leaf_size", type=int, help="Stop splitting branches at or below this item count")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
         "--spectral_embedding_method",
@@ -1547,6 +1569,10 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    if args.adaptive_leaf_size is not None and (
+        args.adaptive_leaf_size < 1 or args.method not in {"recursive_kmeans", "recursive_dmon"}
+    ):
+        raise ValueError("--adaptive_leaf_size must be positive and requires recursive_kmeans or recursive_dmon")
     graph_building_kwargs = json.loads(args.graph_building_kwargs)
     device = torch.device(args.device if torch.cuda.is_available() else "cpu")
     if args.method == "recursive_dmon":
