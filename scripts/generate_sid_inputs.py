@@ -274,7 +274,12 @@ def main():
     if args.adaptive_branching and (args.tokenizer != "recdmon" or args.branch_selection_epochs < 1):
         parser.error("--adaptive-branching requires recdmon and positive --branch-selection-epochs")
 
-    output_dir = args.output_dir or REPO_ROOT / "data" / f"{args.dataset}_{args.tokenizer}"
+    output_name = f"{args.dataset}_{args.tokenizer}"
+    if args.adaptive_branching:
+        output_name += "_adaptive_branch"
+    if args.adaptive_leaf_size is not None:
+        output_name += "_varlen"
+    output_dir = args.output_dir or REPO_ROOT / "data" / output_name
     if output_dir.exists() and (not output_dir.is_dir() or any(output_dir.iterdir())):
         parser.error(f"output directory must be new or empty: {output_dir}")
 

@@ -78,11 +78,12 @@ when it contains at most `N` items or a split produces a single child.
 
 ```shell
 python scripts/generate_sid_inputs.py --dataset Beauty --tokenizer recdmon \
-  --input-dir data/Beauty --adaptive-leaf-size 5 \
-  --output-dir data/Beauty_recdmon_adaptive
+  --input-dir data/Beauty --adaptive-leaf-size 5
 ```
 
-Adaptive runs write the same four JSON files with variable-length SIDs. Each
+Adaptive-depth runs add `_varlen` to the default directory name, for example
+`data/Beauty_recdmon_varlen/`. They write the same four JSON files with
+variable-length SIDs. Each
 SID ends with a token that distinguishes it from other items and prevents it
 from being a prefix of a longer SID. The standard SST builders expect
 fixed-length base SIDs, so downstream consumers of adaptive exports need to
@@ -92,10 +93,11 @@ To combine adaptive branching and depth for RecDMoN, run:
 
 ```shell
 python scripts/generate_sid_inputs.py --dataset Beauty --tokenizer recdmon \
-  --input-dir data/Beauty --adaptive-branching --adaptive-leaf-size 5 \
-  --output-dir data/Beauty_recdmon_varlen
+  --input-dir data/Beauty --adaptive-branching --adaptive-leaf-size 5
 ```
 
+Adaptive branching adds `_adaptive_branch` before any `_varlen` suffix.
+The command above writes to `data/Beauty_recdmon_adaptive_branch_varlen/`.
 RecDMoN tests candidate child counts from 2 to `--recursive-factor` (10 by
 default), excluding the trivial one-child-per-item split. It picks the
 candidate with the highest positive modularity gain. Exact ties favor the
