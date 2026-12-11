@@ -129,6 +129,7 @@ def train_rqvae(args, embeddings_path, histories_path, work_dir, device):
             f"--device={device}",
             f"--global_seed={args.seed}",
             f"--epochs={args.epochs}",
+            "--disable_tensorboard",
             "--num_workers=0",
             "--eval_step=100",
             "--num_emb_list", "256", "256", "256", "256",

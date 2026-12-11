@@ -22,6 +22,7 @@ def parse_args():
 
     parser.add_argument("--lr", type=float, default=1e-3, help="learning rate")
     parser.add_argument("--epochs", type=int, default=20000, help="number of epochs")
+    parser.add_argument("--disable_tensorboard", action="store_true", help="Disable TensorBoard logging")
     parser.add_argument("--batch_size", type=int, default=1024, help="batch size")
     parser.add_argument(
         "--num_workers",

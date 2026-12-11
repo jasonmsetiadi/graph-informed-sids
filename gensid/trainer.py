@@ -5,7 +5,6 @@ import torch
 from time import time
 from torch import optim
 from tqdm import tqdm
-from torch.utils.tensorboard import SummaryWriter
 
 from gensid.utils import ensure_dir, set_color, get_local_time
 import os
@@ -51,8 +50,11 @@ class Trainer(object):
         if self.plain_reconstruction:
             logging.info("PLAIN SEMANTIC RECONSTRUCTION set")
 
-        # TensorBoard
-        self.tb_writer = SummaryWriter(log_dir=os.path.join(self.ckpt_dir, "tensorboard"))
+        self.tb_writer = None
+        if not getattr(args, "disable_tensorboard", False):
+            from torch.utils.tensorboard import SummaryWriter
+
+            self.tb_writer = SummaryWriter(log_dir=os.path.join(self.ckpt_dir, "tensorboard"))
 
         self.max_cluster_level = args.max_cluster_level
         if self.max_cluster_level is None:
@@ -314,11 +316,12 @@ class Trainer(object):
         self.logger.info(set_color("Saving current", "blue") + f": {ckpt_path}")
 
     def _generate_train_loss_output(self, epoch_idx, s_time, e_time, loss, recon_loss, cf_loss, unused_codebooks):
-        self.tb_writer.add_scalar("train/epoch_time_sec", e_time - s_time, epoch_idx)
-        self.tb_writer.add_scalar("train/train_loss", loss, epoch_idx)
-        self.tb_writer.add_scalar("train/loss_reconstruction", recon_loss, epoch_idx)
-        self.tb_writer.add_scalar("train/loss_cf", cf_loss, epoch_idx)
-        self.tb_writer.add_scalar("train/unused_codebooks", unused_codebooks, epoch_idx)
+        if self.tb_writer is not None:
+            self.tb_writer.add_scalar("train/epoch_time_sec", e_time - s_time, epoch_idx)
+            self.tb_writer.add_scalar("train/train_loss", loss, epoch_idx)
+            self.tb_writer.add_scalar("train/loss_reconstruction", recon_loss, epoch_idx)
+            self.tb_writer.add_scalar("train/loss_cf", cf_loss, epoch_idx)
+            self.tb_writer.add_scalar("train/unused_codebooks", unused_codebooks, epoch_idx)
 
         train_loss_output = (
             set_color("epoch %d training", "green") + " [" + set_color("time", "blue") + ": %.2fs, "
@@ -384,7 +387,8 @@ class Trainer(object):
                     + set_color("collision_rate", "blue")
                     + ": %f]"
                 ) % (epoch_idx, valid_end_time - valid_start_time, collision_rate)
-                self.tb_writer.add_scalar("train/collision_rate", collision_rate, epoch_idx)
+                if self.tb_writer is not None:
+                    self.tb_writer.add_scalar("train/collision_rate", collision_rate, epoch_idx)
 
                 self.logger.info(valid_score_output)
 
