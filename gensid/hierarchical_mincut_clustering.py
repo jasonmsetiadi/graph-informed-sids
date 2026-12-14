@@ -61,6 +61,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from scipy.sparse.linalg import eigsh
 from sklearn.cluster import KMeans
+from sklearn.metrics import silhouette_score
 from torch_geometric.nn import GCNConv
 
 from graph_aware_sid.adjacency_fusion import build_embedding_knn_adj, fuse_adjacencies
@@ -357,7 +358,8 @@ def save_outputs(
                 metadata["natural_depth"] = len(graph_labels_coarse_to_fine)
             if args.adaptive_branching:
                 metadata["adaptive_branching"] = True
-                metadata["branch_selection_epochs"] = min(args.branch_selection_epochs, args.recursive_epochs)
+                if args.method == "recursive_dmon":
+                    metadata["branch_selection_epochs"] = min(args.branch_selection_epochs, args.recursive_epochs)
         if args.method == "recursive_spectral":
             metadata.update(
                 {
@@ -588,6 +590,51 @@ def embedding_cluster_subset(
     features = graph_embeddings[subset]
     labels = KMeans(n_clusters=k, random_state=seed, n_init=10).fit_predict(features)
     return labels.astype(np.int64)
+
+
+def sampled_silhouette(features: np.ndarray, labels: np.ndarray, seed: int) -> float:
+    sample_size = 2000
+    if len(labels) <= sample_size:
+        return float(silhouette_score(features, labels))
+
+    rng = np.random.default_rng(seed)
+    # Keep two members of every child so small clusters contribute to the score.
+    representatives = np.concatenate([
+        rng.choice(np.flatnonzero(labels == child), size=2, replace=False)
+        for child in np.unique(labels)
+    ])
+    remaining = np.setdiff1d(np.arange(len(labels)), representatives)
+    extra = rng.choice(remaining, size=max(0, sample_size - len(representatives)), replace=False)
+    sample = np.concatenate((representatives, extra))
+    return float(silhouette_score(features[sample], labels[sample]))
+
+
+def adaptive_kmeans_split(
+    graph_embeddings: np.ndarray,
+    subset: np.ndarray,
+    factor: int,
+    seed: int,
+) -> Tuple[np.ndarray, List[Dict[str, float]]]:
+    """Screen K-means splits by silhouette, keeping at least two items per child."""
+    n = len(subset)
+    features = graph_embeddings[subset]
+    best_score = 0.0
+    best_k = 1
+    best_labels = np.zeros(n, dtype=np.int64)
+    history = []
+    for k in range(2, min(factor, n // 2) + 1):
+        candidate_seed = (seed + k * 100_003) % 2**32
+        labels = KMeans(n_clusters=k, random_state=candidate_seed, n_init=10).fit_predict(features)
+        if np.bincount(labels, minlength=k).min() < 2:
+            continue
+        score = sampled_silhouette(features, labels, seed)
+        history.append({"candidate_k": k, "candidate_silhouette": score})
+        if score > best_score:
+            best_k, best_score, best_labels = k, score, labels
+
+    history.append({"selected_k": best_k, "silhouette": best_score})
+    print(f"K-means split for {n} items: selected k={best_k}, silhouette={best_score:.6g}")
+    return best_labels.astype(np.int64, copy=False), history
 
 
 # -----------------------------------------------------------------------------
@@ -1050,6 +1097,10 @@ def recursive_hierarchy(
                     seed=rng_seed + level * 1009 + int(parent),
                 )
                 local_history = []
+            elif method == "recursive_kmeans" and args.adaptive_branching:
+                local, local_history = adaptive_kmeans_split(
+                    graph_embeddings, subset, factor, rng_seed + level * 1009 + int(parent),
+                )
             elif method == "recursive_kmeans":
                 local = embedding_cluster_subset(
                     graph_embeddings=graph_embeddings,
@@ -1469,7 +1520,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--recursive_levels", type=int, default=2, help="Number of levels for fixed-depth clustering")
     parser.add_argument("--recursive_epochs", type=int, default=100)
     parser.add_argument("--adaptive_leaf_size", type=int, help="Stop splitting branches at or below this item count")
-    parser.add_argument("--adaptive_branching", action="store_true", help="Select RecDMoN branch counts by modularity")
+    parser.add_argument("--adaptive_branching", action="store_true", help="Select branch counts by K-means silhouette or RecDMoN modularity")
     parser.add_argument("--branch_selection_epochs", type=int, default=50, help="Screening epochs per RecDMoN candidate")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
@@ -1648,10 +1699,11 @@ def main() -> None:
         args.adaptive_leaf_size < 1 or args.method not in {"recursive_kmeans", "recursive_dmon"}
     ):
         raise ValueError("--adaptive_leaf_size must be positive and requires recursive_kmeans or recursive_dmon")
-    if args.adaptive_branching and (
-        args.method != "recursive_dmon" or min(args.branch_selection_epochs, args.recursive_epochs) < 1
-    ):
-        raise ValueError("--adaptive_branching requires recursive_dmon and positive screening and training epochs")
+    if args.adaptive_branching:
+        if args.method not in {"recursive_kmeans", "recursive_dmon"}:
+            raise ValueError("--adaptive_branching requires recursive_kmeans or recursive_dmon")
+        if args.method == "recursive_dmon" and min(args.branch_selection_epochs, args.recursive_epochs) < 1:
+            raise ValueError("Adaptive RecDMoN requires positive screening and training epochs")
     graph_building_kwargs = json.loads(args.graph_building_kwargs)
     device = torch.device(args.device if torch.cuda.is_available() else "cpu")
     if args.method == "recursive_dmon":

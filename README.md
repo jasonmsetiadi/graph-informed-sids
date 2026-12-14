@@ -89,6 +89,14 @@ from being a prefix of a longer SID. The standard SST builders expect
 fixed-length base SIDs, so downstream consumers of adaptive exports need to
 support variable-length item IDs.
 
+For recursive K-means, use `--adaptive-leaf-size 5` for variable depth with
+fixed branching. Add `--adaptive-branching` to choose the branch count at each
+split by silhouette score. It tests counts starting at two up to
+`--recursive-factor` (default 10 for adaptive branching), requires at least
+two items per child, and stops if no feasible split has a positive score.
+The default Beauty output directories are `data/Beauty_recursive_kmeans_varlen/`
+and `data/Beauty_recursive_kmeans_adaptive_branch_varlen/`, respectively.
+
 To combine adaptive branching and depth for RecDMoN, run:
 
 ```shell

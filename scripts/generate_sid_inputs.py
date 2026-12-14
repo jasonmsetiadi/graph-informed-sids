@@ -162,7 +162,7 @@ def cluster_recursive(args, embeddings_path, work_dir, device, histories_path=No
             f"--device={device}",
         ]
         if args.adaptive_branching:
-            cluster_args.extend(["--adaptive_branching", f"--branch_selection_epochs={args.branch_selection_epochs}"])
+            cluster_args.append(f"--branch_selection_epochs={args.branch_selection_epochs}")
         unclustered_strategy = "shared"
     else:
         cluster_args = [
@@ -172,6 +172,8 @@ def cluster_recursive(args, embeddings_path, work_dir, device, histories_path=No
             "--device=cpu",
         ]
         unclustered_strategy = "error"
+    if args.adaptive_branching:
+        cluster_args.append("--adaptive_branching")
     if args.adaptive_leaf_size is None:
         cluster_args.append(f"--recursive_levels={args.recursive_levels}")
     else:
@@ -253,7 +255,7 @@ def main():
     parser.add_argument("--recursive-levels", type=int, default=4, help="Number of levels for fixed-depth clustering")
     parser.add_argument("--recursive-epochs", type=int, default=1000, help="Training epochs per RecDMoN split")
     parser.add_argument("--adaptive-leaf-size", type=int, help="Stop recursive branches at or below this item count")
-    parser.add_argument("--adaptive-branching", action="store_true", help="Choose RecDMoN branch counts by modularity")
+    parser.add_argument("--adaptive-branching", action="store_true", help="Choose branch counts by K-means silhouette or RecDMoN modularity")
     parser.add_argument("--branch-selection-epochs", type=int, default=50, help="Screening epochs per RecDMoN candidate")
     args = parser.parse_args()
     if args.recursive_factor is None:
@@ -271,8 +273,11 @@ def main():
         parser.error("--recursive-epochs must be positive")
     if args.adaptive_leaf_size is not None and (args.adaptive_leaf_size < 1 or args.tokenizer == "rqvae"):
         parser.error("--adaptive-leaf-size must be positive and requires recursive_kmeans or recdmon")
-    if args.adaptive_branching and (args.tokenizer != "recdmon" or args.branch_selection_epochs < 1):
-        parser.error("--adaptive-branching requires recdmon and positive --branch-selection-epochs")
+    if args.adaptive_branching:
+        if args.tokenizer == "rqvae":
+            parser.error("--adaptive-branching requires recursive_kmeans or recdmon")
+        if args.tokenizer == "recdmon" and args.branch_selection_epochs < 1:
+            parser.error("--branch-selection-epochs must be positive for adaptive RecDMoN")
 
     output_name = f"{args.dataset}_{args.tokenizer}"
     if args.adaptive_branching:
