@@ -32,7 +32,7 @@ python scripts/generate_sid_inputs.py --dataset Beauty --tokenizer rqvae \
   --input-dir data/Beauty
 ```
 
-The SID exporter uses `google/flan-t5-xl` with the SST TIGER-KM embedding
+For embedding-based tokenizers, the exporter uses `google/flan-t5-xl` with the SST TIGER-KM embedding
 recipe. It encodes titles and descriptions separately with a 128-token cap
 per field, mean-pools the non-padding token states, and averages the field
 vectors. It exports
@@ -113,6 +113,41 @@ smaller child count, and screening continues through the full range. The default
 screening budget is 50 epochs per candidate, capped by `--recursive-epochs`. Use
 `--branch-selection-epochs` to change it. When no candidate improves
 modularity, the branch stops even if it has more than five items.
+
+For embedding-free average-linkage clustering with cosine co-occurrence, run:
+
+```shell
+python scripts/generate_sid_inputs.py --dataset Beauty --tokenizer cosine_hac \
+  --input-dir data/Beauty
+```
+
+The exporter holds out the final two interactions per user and counts each
+remaining user–item pair once. It computes cosine distances over the resulting
+item–user vectors and builds a binary merge tree. By default, the exporter
+compresses paths using the **5th percentile** of positive height gaps. Each
+observed item receives its path to its singleton leaf in the resulting tree.
+Items absent from training share a reserved first token and get distinct
+second tokens. The four files go to `data/Beauty_cosine_hac_gap_p5_varlen/`.
+Average linkage uses quadratic memory in
+the number of observed items, and the resulting SIDs can vary widely in length.
+Downstream consumers of these SIDs must support variable-length item IDs and
+register the exported position tokens, including prefixes after `z` such as
+`<aa_0>`.
+
+To change the compression threshold, pass `--hac-gap-percentile`:
+
+```shell
+python scripts/generate_sid_inputs.py --dataset Beauty --tokenizer cosine_hac \
+  --input-dir data/Beauty --hac-gap-percentile 90
+```
+
+The threshold is the requested percentile of positive height differences
+between adjacent internal nodes in the original merge tree. The compressor
+compares each node with its nearest retained ancestor, contracts smaller
+gaps and exact height ties, and keeps all singleton leaves. Higher
+percentiles generally produce shorter SIDs. This example writes to
+`data/Beauty_cosine_hac_gap_p90_varlen/`. Use `--hac-no-compression` to export
+the original binary paths to `data/Beauty_cosine_hac_varlen/`.
 
 ## Reproducing Experiments
 

@@ -244,13 +244,16 @@ def export_bundle(dataset, index, interactions, interactions_json, output_dir):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dataset", choices=["Beauty", "Instruments", "Yelp"], required=True)
-    parser.add_argument("--tokenizer", type=str.lower, choices=["rqvae", "recursive_kmeans", "recdmon"], required=True)
+    parser.add_argument("--tokenizer", type=str.lower, choices=["rqvae", "recursive_kmeans", "recdmon", "cosine_hac"], required=True)
     parser.add_argument("--input-dir", type=Path, required=True, help="Directory with the matching item and interaction JSON files")
     parser.add_argument("--output-dir", type=Path, help="New or empty directory for the four exported files")
     parser.add_argument("--device", help="PyTorch device, defaults to CUDA when available or CPU")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--epochs", type=int, default=20000)
     parser.add_argument("--embeddings-path", type=Path, help="Existing FLAN-T5-XL .npy matrix, sorted by numeric item ID")
+    hac_compression = parser.add_mutually_exclusive_group()
+    hac_compression.add_argument("--hac-gap-percentile", type=float, help="Cosine HAC height-gap percentile (default: 5)")
+    hac_compression.add_argument("--hac-no-compression", action="store_true", help="Keep the original cosine HAC binary paths")
     parser.add_argument("--recursive-factor", type=int, help="Maximum children per split (default: 6, or 10 with adaptive branching)")
     parser.add_argument("--recursive-levels", type=int, default=4, help="Number of levels for fixed-depth clustering")
     parser.add_argument("--recursive-epochs", type=int, default=1000, help="Training epochs per RecDMoN split")
@@ -258,23 +261,33 @@ def main():
     parser.add_argument("--adaptive-branching", action="store_true", help="Choose branch counts by K-means silhouette or RecDMoN modularity")
     parser.add_argument("--branch-selection-epochs", type=int, default=50, help="Screening epochs per RecDMoN candidate")
     args = parser.parse_args()
+    if args.hac_gap_percentile is not None and (
+        args.tokenizer != "cosine_hac" or not 0 <= args.hac_gap_percentile <= 100
+    ):
+        parser.error("--hac-gap-percentile requires cosine_hac and a percentile between 0 and 100")
+    if args.hac_no_compression and args.tokenizer != "cosine_hac":
+        parser.error("--hac-no-compression requires cosine_hac")
+    if args.tokenizer == "cosine_hac" and not args.hac_no_compression and args.hac_gap_percentile is None:
+        args.hac_gap_percentile = 5
     if args.recursive_factor is None:
         args.recursive_factor = 10 if args.adaptive_branching else 6
     if args.epochs < 1:
         parser.error("--epochs must be positive")
     if not 0 <= args.seed < 2**32:
         parser.error("--seed must be between 0 and 4294967295")
-    if args.tokenizer != "rqvae":
+    if args.tokenizer in {"recursive_kmeans", "recdmon"}:
         if args.recursive_factor < 2:
             parser.error("--recursive-factor must be at least 2")
         if args.adaptive_leaf_size is None and not 1 <= args.recursive_levels <= 25:
             parser.error("--recursive-levels must be between 1 and 25")
     if args.tokenizer == "recdmon" and args.recursive_epochs < 1:
         parser.error("--recursive-epochs must be positive")
-    if args.adaptive_leaf_size is not None and (args.adaptive_leaf_size < 1 or args.tokenizer == "rqvae"):
+    if args.adaptive_leaf_size is not None and (
+        args.adaptive_leaf_size < 1 or args.tokenizer not in {"recursive_kmeans", "recdmon"}
+    ):
         parser.error("--adaptive-leaf-size must be positive and requires recursive_kmeans or recdmon")
     if args.adaptive_branching:
-        if args.tokenizer == "rqvae":
+        if args.tokenizer not in {"recursive_kmeans", "recdmon"}:
             parser.error("--adaptive-branching requires recursive_kmeans or recdmon")
         if args.tokenizer == "recdmon" and args.branch_selection_epochs < 1:
             parser.error("--branch-selection-epochs must be positive for adaptive RecDMoN")
@@ -282,7 +295,9 @@ def main():
     output_name = f"{args.dataset}_{args.tokenizer}"
     if args.adaptive_branching:
         output_name += "_adaptive_branch"
-    if args.adaptive_leaf_size is not None:
+    if args.hac_gap_percentile is not None:
+        output_name += f"_gap_p{args.hac_gap_percentile:g}"
+    if args.adaptive_leaf_size is not None or args.tokenizer == "cosine_hac":
         output_name += "_varlen"
     output_dir = args.output_dir or REPO_ROOT / "data" / output_name
     if output_dir.exists() and (not output_dir.is_dir() or any(output_dir.iterdir())):
@@ -303,13 +318,14 @@ def main():
         missing = {str(item) for history in interactions.values() for item in history} - items.keys()
         if missing:
             raise ValueError(f"{len(missing)} interaction items are missing from the catalog, including {min(missing)!r}.")
-        device = args.device
-        if device is None and (args.embeddings_path is None or args.tokenizer != "recursive_kmeans"):
-            import torch
-
-            device = "cuda:0" if torch.cuda.is_available() else "cpu"
         item_ids = sorted(items, key=int)
-        embeddings_path = get_embeddings_path(args, items, item_ids, device)
+        if args.tokenizer != "cosine_hac":
+            device = args.device
+            if device is None and (args.embeddings_path is None or args.tokenizer != "recursive_kmeans"):
+                import torch
+
+                device = "cuda:0" if torch.cuda.is_available() else "cpu"
+            embeddings_path = get_embeddings_path(args, items, item_ids, device)
         with TemporaryDirectory(prefix=f"{args.tokenizer}-") as temporary:
             work_dir = Path(temporary)
             histories_path = None
@@ -318,14 +334,31 @@ def main():
                 cache.mkdir(parents=True)
                 histories_path = cache / f"{args.dataset}.inter.json"
                 prepare_row_histories(interactions, item_ids, histories_path)
-            if args.tokenizer == "rqvae":
+            if args.tokenizer == "cosine_hac":
+                index_path = work_dir / "index.json"
+                hac_args = []
+                if args.hac_gap_percentile is not None:
+                    hac_args = ["--gap-percentile", str(args.hac_gap_percentile)]
+                subprocess.run(
+                    [
+                        sys.executable, "-u", "-m", "gensid.cosine_cooccurrence_hac",
+                        "--interactions", str(histories_path),
+                        "--num-items", str(len(item_ids)), "--output", str(index_path),
+                        *hac_args,
+                    ],
+                    cwd=REPO_ROOT,
+                    check=True,
+                )
+                row_index = load_json(index_path)
+            elif args.tokenizer == "rqvae":
                 row_index = train_rqvae(args, embeddings_path, histories_path, work_dir, device)
             else:
                 row_index = cluster_recursive(args, embeddings_path, work_dir, device, histories_path)
             index = {item_id: row_index[str(row)] for row, item_id in enumerate(item_ids)}
         export_bundle(args.dataset, index, interactions, interactions_json, output_dir)
     except subprocess.CalledProcessError as error:
-        parser.exit(1, f"{Path(error.cmd[2]).name} failed with exit status {error.returncode}.\n")
+        command = error.cmd[3] if error.cmd[2] == "-m" else Path(error.cmd[2]).name
+        parser.exit(1, f"{command} failed with exit status {error.returncode}.\n")
     except (OSError, ValueError) as error:
         parser.exit(1, f"Could not generate SID inputs: {error}\n")
 
