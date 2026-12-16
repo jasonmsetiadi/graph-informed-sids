@@ -1,4 +1,4 @@
-"""Train a tokenizer on processed dataset files and export fixed SID and IST inputs."""
+"""Build a tokenizer from processed dataset files and export SID and IST inputs."""
 
 import argparse
 import hashlib
@@ -244,13 +244,21 @@ def export_bundle(dataset, index, interactions, interactions_json, output_dir):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dataset", choices=["Beauty", "Instruments", "Yelp"], required=True)
-    parser.add_argument("--tokenizer", type=str.lower, choices=["rqvae", "recursive_kmeans", "recdmon", "cosine_hac"], required=True)
+    parser.add_argument(
+        "--tokenizer",
+        type=str.lower,
+        choices=["rqvae", "recursive_kmeans", "recdmon", "cosine_hac", "content_hac"],
+        required=True,
+    )
     parser.add_argument("--input-dir", type=Path, required=True, help="Directory with the matching item and interaction JSON files")
     parser.add_argument("--output-dir", type=Path, help="New or empty directory for the four exported files")
     parser.add_argument("--device", help="PyTorch device, defaults to CUDA when available or CPU")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--epochs", type=int, default=20000)
     parser.add_argument("--embeddings-path", type=Path, help="Existing FLAN-T5-XL .npy matrix, sorted by numeric item ID")
+    parser.add_argument(
+        "--hac-similarity-power", type=float, help="Exponent for content HAC cosine similarity (default: 5)",
+    )
     hac_compression = parser.add_mutually_exclusive_group()
     hac_compression.add_argument("--hac-gap-percentile", type=float, help="Cosine HAC height-gap percentile (default: 5)")
     hac_compression.add_argument("--hac-no-compression", action="store_true", help="Keep the original cosine HAC binary paths")
@@ -261,13 +269,19 @@ def main():
     parser.add_argument("--adaptive-branching", action="store_true", help="Choose branch counts by K-means silhouette or RecDMoN modularity")
     parser.add_argument("--branch-selection-epochs", type=int, default=50, help="Screening epochs per RecDMoN candidate")
     args = parser.parse_args()
-    if args.hac_gap_percentile is not None and (
-        args.tokenizer != "cosine_hac" or not 0 <= args.hac_gap_percentile <= 100
+    is_hac = args.tokenizer in {"cosine_hac", "content_hac"}
+    if args.hac_similarity_power is not None and (
+        args.tokenizer != "content_hac" or not 0 < args.hac_similarity_power < float("inf")
     ):
-        parser.error("--hac-gap-percentile requires cosine_hac and a percentile between 0 and 100")
-    if args.hac_no_compression and args.tokenizer != "cosine_hac":
-        parser.error("--hac-no-compression requires cosine_hac")
-    if args.tokenizer == "cosine_hac" and not args.hac_no_compression and args.hac_gap_percentile is None:
+        parser.error("--hac-similarity-power requires content_hac and a positive finite value")
+    content_power = 5 if args.hac_similarity_power is None else args.hac_similarity_power
+    if args.hac_gap_percentile is not None and (
+        not is_hac or not 0 <= args.hac_gap_percentile <= 100
+    ):
+        parser.error("--hac-gap-percentile requires cosine_hac or content_hac and a percentile between 0 and 100")
+    if args.hac_no_compression and not is_hac:
+        parser.error("--hac-no-compression requires cosine_hac or content_hac")
+    if is_hac and not args.hac_no_compression and args.hac_gap_percentile is None:
         args.hac_gap_percentile = 5
     if args.recursive_factor is None:
         args.recursive_factor = 10 if args.adaptive_branching else 6
@@ -293,11 +307,13 @@ def main():
             parser.error("--branch-selection-epochs must be positive for adaptive RecDMoN")
 
     output_name = f"{args.dataset}_{args.tokenizer}"
+    if args.tokenizer == "content_hac":
+        output_name += f"_power{content_power:g}"
     if args.adaptive_branching:
         output_name += "_adaptive_branch"
     if args.hac_gap_percentile is not None:
         output_name += f"_gap_p{args.hac_gap_percentile:g}"
-    if args.adaptive_leaf_size is not None or args.tokenizer == "cosine_hac":
+    if args.adaptive_leaf_size is not None or is_hac:
         output_name += "_varlen"
     output_dir = args.output_dir or REPO_ROOT / "data" / output_name
     if output_dir.exists() and (not output_dir.is_dir() or any(output_dir.iterdir())):
@@ -321,7 +337,7 @@ def main():
         item_ids = sorted(items, key=int)
         if args.tokenizer != "cosine_hac":
             device = args.device
-            if device is None and (args.embeddings_path is None or args.tokenizer != "recursive_kmeans"):
+            if device is None and (args.embeddings_path is None or args.tokenizer in {"rqvae", "recdmon"}):
                 import torch
 
                 device = "cuda:0" if torch.cuda.is_available() else "cpu"
@@ -329,22 +345,27 @@ def main():
         with TemporaryDirectory(prefix=f"{args.tokenizer}-") as temporary:
             work_dir = Path(temporary)
             histories_path = None
-            if args.tokenizer != "recursive_kmeans":
+            if args.tokenizer in {"rqvae", "recdmon", "cosine_hac"}:
                 cache = work_dir / "cache" / "gensid" / args.dataset
                 cache.mkdir(parents=True)
                 histories_path = cache / f"{args.dataset}.inter.json"
                 prepare_row_histories(interactions, item_ids, histories_path)
-            if args.tokenizer == "cosine_hac":
+            if is_hac:
                 index_path = work_dir / "index.json"
+                if args.tokenizer == "content_hac":
+                    source_args = [
+                        "--embeddings", str(embeddings_path), "--similarity-power", str(content_power),
+                    ]
+                else:
+                    source_args = ["--interactions", str(histories_path)]
                 hac_args = []
                 if args.hac_gap_percentile is not None:
                     hac_args = ["--gap-percentile", str(args.hac_gap_percentile)]
                 subprocess.run(
                     [
                         sys.executable, "-u", "-m", "gensid.cosine_cooccurrence_hac",
-                        "--interactions", str(histories_path),
                         "--num-items", str(len(item_ids)), "--output", str(index_path),
-                        *hac_args,
+                        *source_args, *hac_args,
                     ],
                     cwd=REPO_ROOT,
                     check=True,

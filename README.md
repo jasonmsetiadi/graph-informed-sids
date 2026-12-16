@@ -149,6 +149,23 @@ percentiles generally produce shorter SIDs. This example writes to
 `data/Beauty_cosine_hac_gap_p90_varlen/`. Use `--hac-no-compression` to export
 the original binary paths to `data/Beauty_cosine_hac_varlen/`.
 
+Content-only HAC uses FLAN-T5-XL embeddings of item titles and descriptions
+with average linkage. The clustering distance is `1 - max(0, cosine)^power`.
+The default power is 5. Set `--hac-similarity-power` to try another positive
+exponent.
+
+```shell
+python scripts/generate_sid_inputs.py --dataset Beauty --tokenizer content_hac \
+  --input-dir data/Beauty
+```
+
+The four files go to `data/Beauty_content_hac_power5_gap_p5_varlen/` by default. Use
+`--hac-gap-percentile` or `--hac-no-compression` to control compression.
+The exporter reuses its embedding cache or accepts `--embeddings-path` for a
+FLAN-T5-XL matrix in numeric item ID order. Every catalog item gets a tree path,
+including items absent from training. The interaction file is used to build
+the downstream training inputs.
+
 ## Reproducing Experiments
 
 The MIND dataset requires signing Microsoft's license terms, and Yelp 2018 is only available via Kaggle. Download both manually and place them under `cache/{dataset}/raw/`. The dataset classes handle processing the raw files.
