@@ -261,18 +261,21 @@ def hac_tree(merges: np.ndarray, gap_percentile: float | None) -> tuple[dict[int
 def write_sid_length_analysis(
     path: Path, merges: np.ndarray | None, clustered_count: int, fallback_count: int,
     exported_percentile: float | None,
+    *,
+    sweep_only: bool = False,
 ) -> None:
     item_count = clustered_count + fallback_count
     if not item_count:
         raise ValueError("SID length analysis requires at least one catalog item.")
     percentiles = set(range(5, 101, 5))
-    if exported_percentile is not None:
+    if not sweep_only and exported_percentile is not None:
         percentiles.add(exported_percentile)
 
+    export_column = [] if sweep_only else ["is_exported"]
     with path.open("w", encoding="utf-8", newline="") as stream:
         writer = csv.writer(stream)
         writer.writerow([
-            "percentile", "merge_height_gap_threshold", "is_exported", "items", "fallback_items",
+            "percentile", "merge_height_gap_threshold", *export_column, "items", "fallback_items",
             "mean_sid_length", "median_sid_length", "min_sid_length", "max_sid_length", "p95_sid_length",
         ])
         for percentile in (None, *sorted(percentiles)):
@@ -290,9 +293,10 @@ def write_sid_length_analysis(
             elif clustered_count == 1:
                 lengths[0] = 1
             median, p95 = np.percentile(lengths, [50, 95])
+            exported = [] if sweep_only else [percentile == exported_percentile]
             writer.writerow([
                 "uncompressed" if percentile is None else percentile, threshold,
-                percentile == exported_percentile, item_count, fallback_count,
+                *exported, item_count, fallback_count,
                 lengths.mean(), median, lengths.min(), lengths.max(), p95,
             ])
 
@@ -304,6 +308,7 @@ def build_tree_sid_index(
     unclustered_items: Iterable[int] = (),
     *,
     analysis_csv: Path | None = None,
+    analysis_sweep_only: bool = False,
 ) -> dict[str, list[str]]:
     n = len(clustered_items)
     root = 2 * n - 2
@@ -318,7 +323,9 @@ def build_tree_sid_index(
     reserved = len(tree[root]) if n > 1 else 2
     index = {str(item): [f"<a_{reserved}>", f"<b_{rank}>"] for rank, item in enumerate(unclustered_items)}
     if analysis_csv is not None:
-        write_sid_length_analysis(analysis_csv, merges, n, len(index), gap_percentile)
+        write_sid_length_analysis(
+            analysis_csv, merges, n, len(index), gap_percentile, sweep_only=analysis_sweep_only,
+        )
     if n <= 1:
         if n == 1:
             index[str(clustered_items[0])] = ["<a_0>"]
@@ -353,6 +360,8 @@ def main() -> None:
     parser.add_argument("--num-items", type=int, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--analysis-csv", type=Path, help="Write a SID length sweep CSV")
+    parser.add_argument("--analysis-sweep-only", action="store_true",
+                        help="Write a hybrid analysis CSV independent of the exported compression percentile")
     parser.add_argument("--gap-percentile", type=float, help="Percentile of positive linkage height gaps")
     parser.add_argument("--similarity-power", type=float, help="Exponent for content cosine similarity (default: 5)")
     parser.add_argument("--hybrid-tau", type=float, help="Interaction-count reliability smoothing (default: 30)")
@@ -368,6 +377,8 @@ def main() -> None:
     if args.content_pair_cache_dir is not None and args.embeddings is None:
         parser.error("--content-pair-cache-dir requires --embeddings")
     hybrid = args.interactions is not None and args.embeddings is not None
+    if args.analysis_sweep_only and (not hybrid or args.analysis_csv is None):
+        parser.error("--analysis-sweep-only requires hybrid HAC with --analysis-csv")
     calibrated = hybrid and args.hybrid_percentile_calibration is not False
     if not hybrid and (
         args.hybrid_tau is not None or args.hybrid_beta is not None or args.hybrid_percentile_calibration is not None
@@ -405,6 +416,7 @@ def main() -> None:
                     calibrate_percentiles=calibrated, content_pair_cache=content_pair_cache,
                 ),
                 np.arange(args.num_items), args.gap_percentile, analysis_csv=args.analysis_csv,
+                analysis_sweep_only=args.analysis_sweep_only,
             )
         else:
             index = build_content_sid_index(

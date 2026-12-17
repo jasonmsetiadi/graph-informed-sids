@@ -187,12 +187,15 @@ Use `--hac-hybrid-tau` or `--hac-hybrid-beta` to change the fusion weights.
 Use `--no-hac-hybrid-percentile-calibration` to reproduce the uncalibrated
 experiment with power-5 content similarity and event counts for reliability.
 
-Every HAC SID bundle includes `sid_length_analysis.csv`. It reports catalog-wide
-mean, median, minimum, maximum, and 95th-percentile SID length for the
-uncompressed tree and P5 through P100 in steps of 5. The exporter reuses the
-same fitted tree for the sweep and marks the row used by the SID index. A
-custom export percentile is included even when it falls outside the sweep
-grid. Collaborative rows include the two-token fallback SIDs.
+HAC analysis CSVs report catalog-wide mean, median, minimum, maximum, and
+95th-percentile SID length. Hybrid HAC writes one shared sweep per dataset
+and hybrid configuration under `analysis/`, such as
+`analysis/Beauty_hybrid_hac_percentile_tau30_beta1_sid_length_analysis.csv`.
+The shared sweep covers the uncompressed tree and P5 through P100 in steps
+of 5. Each hybrid SID bundle's directory name records the exported percentile.
+Content and collaborative HAC write `sid_length_analysis.csv` into each
+bundle, with a row marked for the exported percentile. Collaborative rows
+include the two-token fallback SIDs.
 
 Content and hybrid HAC share a cache of clipped item-pair cosine scores under
 `cache/sid_inputs/<dataset>/content_pair_scores/`. The cache is keyed by the

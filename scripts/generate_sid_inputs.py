@@ -243,6 +243,17 @@ def export_bundle(dataset, index, interactions, interactions_json, output_dir, *
     print(f"Wrote {len(index):,} item SIDs and {len(train_data):,} IST training rows to {output_dir}.")
 
 
+def save_shared_analysis(source: Path, destination: Path) -> None:
+    contents = source.read_bytes()
+    if destination.is_file() and destination.read_bytes() == contents:
+        return
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=destination.parent, prefix=".hac-analysis-") as staging:
+        temporary = Path(staging) / destination.name
+        temporary.write_bytes(contents)
+        temporary.replace(destination)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dataset", choices=["Beauty", "Instruments", "Yelp"], required=True)
@@ -340,8 +351,10 @@ def main():
         output_name += "_percentile"
     elif uses_hac_content:
         output_name += f"_power{content_power:g}"
+    shared_analysis = None
     if args.tokenizer == "hybrid_hac":
         output_name += f"_tau{hybrid_tau:g}_beta{hybrid_beta:g}"
+        shared_analysis = REPO_ROOT / "analysis" / f"{output_name}_sid_length_analysis.csv"
     if args.adaptive_branching:
         output_name += "_adaptive_branch"
     if args.hac_gap_percentile is not None:
@@ -398,6 +411,7 @@ def main():
                     source_args.extend(["--interactions", str(histories_path)])
                 if args.tokenizer == "hybrid_hac":
                     source_args.extend(["--hybrid-tau", str(hybrid_tau), "--hybrid-beta", str(hybrid_beta)])
+                    source_args.append("--analysis-sweep-only")
                     if not calibrated:
                         source_args.append("--no-hybrid-percentile-calibration")
                 hac_args = []
@@ -419,9 +433,14 @@ def main():
             else:
                 row_index = cluster_recursive(args, embeddings_path, work_dir, device, histories_path)
             index = {item_id: row_index[str(row)] for row, item_id in enumerate(item_ids)}
+            if shared_analysis is not None:
+                save_shared_analysis(analysis_csv, shared_analysis)
             export_bundle(
-                args.dataset, index, interactions, interactions_json, output_dir, analysis_csv=analysis_csv,
+                args.dataset, index, interactions, interactions_json, output_dir,
+                analysis_csv=analysis_csv if shared_analysis is None else None,
             )
+            if shared_analysis is not None:
+                print(f"SID length sweep: {shared_analysis}")
     except subprocess.CalledProcessError as error:
         command = error.cmd[3] if error.cmd[2] == "-m" else Path(error.cmd[2]).name
         parser.exit(1, f"{command} failed with exit status {error.returncode}.\n")
