@@ -1,6 +1,7 @@
 """Build full-path semantic IDs with average linkage on cosine distances."""
 
 import argparse
+import csv
 import json
 from collections.abc import Iterable
 from pathlib import Path
@@ -89,7 +90,11 @@ def compress_tree(merges: np.ndarray, percentile: float) -> tuple[dict[int, list
 
 
 def build_sid_index(
-    histories: dict[str, list[int]], num_items: int, gap_percentile: float | None = None,
+    histories: dict[str, list[int]],
+    num_items: int,
+    gap_percentile: float | None = None,
+    *,
+    analysis_csv: Path | None = None,
 ) -> dict[str, list[str]]:
     item_users = training_item_users(histories, num_items)
     observed_mask = item_users.getnnz(axis=1) > 0
@@ -98,6 +103,7 @@ def build_sid_index(
     print(f"Cosine co-occurrence HAC: {len(observed):,} observed items, {len(unobserved):,} outside training.", flush=True)
     return build_tree_sid_index(
         condensed_cosine_distances(item_users[observed]), observed, gap_percentile, unobserved,
+        analysis_csv=analysis_csv,
     )
 
 
@@ -106,11 +112,13 @@ def build_content_sid_index(
     gap_percentile: float | None = None,
     *,
     similarity_power: float = DEFAULT_CONTENT_HAC_POWER,
+    analysis_csv: Path | None = None,
 ) -> dict[str, list[str]]:
     validate_content_embeddings(embeddings, similarity_power)
     print(f"Content HAC: {len(embeddings):,} catalog items, similarity power {similarity_power:g}.", flush=True)
     return build_tree_sid_index(
         content_cosine_distances(embeddings, similarity_power), np.arange(len(embeddings)), gap_percentile,
+        analysis_csv=analysis_csv,
     )
 
 
@@ -202,25 +210,74 @@ def hybrid_cosine_distances(
     return np.clip(distances, 0.0, 1.0, out=distances)
 
 
+def hac_tree(merges: np.ndarray, gap_percentile: float | None) -> tuple[dict[int, list[int]], float | None]:
+    if gap_percentile is not None:
+        return compress_tree(merges, gap_percentile)
+    n = len(merges) + 1
+    return {n + i: pair for i, pair in enumerate(merges[:, :2].astype(np.int64).tolist())}, None
+
+
+def write_sid_length_analysis(
+    path: Path, merges: np.ndarray | None, clustered_count: int, fallback_count: int,
+    exported_percentile: float | None,
+) -> None:
+    item_count = clustered_count + fallback_count
+    if not item_count:
+        raise ValueError("SID length analysis requires at least one catalog item.")
+    percentiles = set(range(5, 101, 5))
+    if exported_percentile is not None:
+        percentiles.add(exported_percentile)
+
+    with path.open("w", encoding="utf-8", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow([
+            "percentile", "merge_height_gap_threshold", "is_exported", "items", "fallback_items",
+            "mean_sid_length", "median_sid_length", "min_sid_length", "max_sid_length", "p95_sid_length",
+        ])
+        for percentile in (None, *sorted(percentiles)):
+            lengths = np.full(item_count, 2, dtype=np.int64)
+            threshold = None
+            if merges is not None:
+                tree, threshold = hac_tree(merges, percentile)
+                stack = [(2 * clustered_count - 2, 0)]
+                while stack:
+                    node, depth = stack.pop()
+                    if node < clustered_count:
+                        lengths[node] = depth
+                    else:
+                        stack.extend((child, depth + 1) for child in tree[node])
+            elif clustered_count == 1:
+                lengths[0] = 1
+            median, p95 = np.percentile(lengths, [50, 95])
+            writer.writerow([
+                "uncompressed" if percentile is None else percentile, threshold,
+                percentile == exported_percentile, item_count, fallback_count,
+                lengths.mean(), median, lengths.min(), lengths.max(), p95,
+            ])
+
+
 def build_tree_sid_index(
     distances: np.ndarray,
     clustered_items: np.ndarray,
     gap_percentile: float | None,
     unclustered_items: Iterable[int] = (),
+    *,
+    analysis_csv: Path | None = None,
 ) -> dict[str, list[str]]:
     n = len(clustered_items)
     root = 2 * n - 2
+    merges = None
     if n > 1:
         merges = linkage(distances, method="average")
         del distances
-        if gap_percentile is None:
-            tree = {n + i: pair for i, pair in enumerate(merges[:, :2].astype(np.int64).tolist())}
-        else:
-            tree, threshold = compress_tree(merges, gap_percentile)
+        tree, threshold = hac_tree(merges, gap_percentile)
+        if threshold is not None:
             print(f"HAC height-gap threshold at P{gap_percentile:g}: {threshold:.6g}.", flush=True)
 
     reserved = len(tree[root]) if n > 1 else 2
     index = {str(item): [f"<a_{reserved}>", f"<b_{rank}>"] for rank, item in enumerate(unclustered_items)}
+    if analysis_csv is not None:
+        write_sid_length_analysis(analysis_csv, merges, n, len(index), gap_percentile)
     if n <= 1:
         if n == 1:
             index[str(clustered_items[0])] = ["<a_0>"]
@@ -253,6 +310,7 @@ def main() -> None:
     parser.add_argument("--embeddings", type=Path, help="NumPy embeddings in catalog row order")
     parser.add_argument("--num-items", type=int, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--analysis-csv", type=Path, help="Write a SID length sweep CSV")
     parser.add_argument("--gap-percentile", type=float, help="Percentile of positive linkage height gaps")
     parser.add_argument("--similarity-power", type=float, help="Exponent for content cosine similarity (default: 5)")
     parser.add_argument("--hybrid-tau", type=float, help="Interaction-count reliability smoothing (default: 30)")
@@ -299,12 +357,14 @@ def main() -> None:
                     histories, embeddings, tau=tau, beta=beta, similarity_power=power,
                     calibrate_percentiles=calibrated,
                 ),
-                np.arange(args.num_items), args.gap_percentile,
+                np.arange(args.num_items), args.gap_percentile, analysis_csv=args.analysis_csv,
             )
         else:
-            index = build_content_sid_index(embeddings, args.gap_percentile, similarity_power=power)
+            index = build_content_sid_index(
+                embeddings, args.gap_percentile, similarity_power=power, analysis_csv=args.analysis_csv,
+            )
     else:
-        index = build_sid_index(histories, args.num_items, args.gap_percentile)
+        index = build_sid_index(histories, args.num_items, args.gap_percentile, analysis_csv=args.analysis_csv)
     with args.output.open("w", encoding="utf-8") as output:
         json.dump(index, output)
 

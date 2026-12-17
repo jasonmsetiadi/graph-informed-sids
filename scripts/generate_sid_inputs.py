@@ -208,7 +208,7 @@ def cluster_recursive(args, embeddings_path, work_dir, device, histories_path=No
     return load_json(index_path)
 
 
-def export_bundle(dataset, index, interactions, interactions_json, output_dir):
+def export_bundle(dataset, index, interactions, interactions_json, output_dir, *, analysis_csv=None):
     item_to_sid = {item: "".join(tokens) for item, tokens in index.items()}
     counts = Counter(str(item) for history in interactions.values() for item in history)
     sid_to_pid = defaultdict(list)
@@ -237,6 +237,8 @@ def export_bundle(dataset, index, interactions, interactions_json, output_dir):
         (bundle / f"{dataset}.inter.json").write_bytes(interactions_json)
         save_json(bundle / f"{dataset}.sid2pid.json", sid_to_pid)
         save_json(bundle / "train_data.json", train_data)
+        if analysis_csv is not None:
+            (bundle / "sid_length_analysis.csv").write_bytes(analysis_csv.read_bytes())
         bundle.rename(output_dir)
     print(f"Wrote {len(index):,} item SIDs and {len(train_data):,} IST training rows to {output_dir}.")
 
@@ -376,6 +378,7 @@ def main():
         with TemporaryDirectory(prefix=f"{args.tokenizer}-") as temporary:
             work_dir = Path(temporary)
             histories_path = None
+            analysis_csv = None
             if args.tokenizer in {"rqvae", "recdmon", "cosine_hac", "hybrid_hac"}:
                 cache = work_dir / "cache" / "gensid" / args.dataset
                 cache.mkdir(parents=True)
@@ -383,6 +386,7 @@ def main():
                 prepare_row_histories(interactions, item_ids, histories_path)
             if is_hac:
                 index_path = work_dir / "index.json"
+                analysis_csv = work_dir / "sid_length_analysis.csv"
                 source_args = []
                 if uses_hac_content:
                     source_args.extend([
@@ -401,6 +405,7 @@ def main():
                     [
                         sys.executable, "-u", "-m", "gensid.cosine_cooccurrence_hac",
                         "--num-items", str(len(item_ids)), "--output", str(index_path),
+                        "--analysis-csv", str(analysis_csv),
                         *source_args, *hac_args,
                     ],
                     cwd=REPO_ROOT,
@@ -412,7 +417,9 @@ def main():
             else:
                 row_index = cluster_recursive(args, embeddings_path, work_dir, device, histories_path)
             index = {item_id: row_index[str(row)] for row, item_id in enumerate(item_ids)}
-        export_bundle(args.dataset, index, interactions, interactions_json, output_dir)
+            export_bundle(
+                args.dataset, index, interactions, interactions_json, output_dir, analysis_csv=analysis_csv,
+            )
     except subprocess.CalledProcessError as error:
         command = error.cmd[3] if error.cmd[2] == "-m" else Path(error.cmd[2]).name
         parser.exit(1, f"{command} failed with exit status {error.returncode}.\n")

@@ -127,7 +127,7 @@ item–user vectors and builds a binary merge tree. By default, the exporter
 compresses paths using the **5th percentile** of positive height gaps. Each
 observed item receives its path to its singleton leaf in the resulting tree.
 Items absent from training share a reserved first token and get distinct
-second tokens. The four files go to `data/Beauty_cosine_hac_gap_p5_varlen/`.
+second tokens. The SID bundle goes to `data/Beauty_cosine_hac_gap_p5_varlen/`.
 Average linkage uses quadratic memory in
 the number of observed items, and the resulting SIDs can vary widely in length.
 Downstream consumers of these SIDs must support variable-length item IDs and
@@ -159,7 +159,7 @@ python scripts/generate_sid_inputs.py --dataset Beauty --tokenizer content_hac \
   --input-dir data/Beauty
 ```
 
-The four files go to `data/Beauty_content_hac_power5_gap_p5_varlen/` by default. Use
+The SID bundle goes to `data/Beauty_content_hac_power5_gap_p5_varlen/` by default. Use
 `--hac-gap-percentile` or `--hac-no-compression` to control compression.
 The exporter reuses its embedding cache or accepts `--embeddings-path` for a
 FLAN-T5-XL matrix in numeric item ID order. Every catalog item gets a tree path,
@@ -186,6 +186,13 @@ The default output is `data/Beauty_hybrid_hac_percentile_tau30_beta1_gap_p5_varl
 Use `--hac-hybrid-tau` or `--hac-hybrid-beta` to change the fusion weights.
 Use `--no-hac-hybrid-percentile-calibration` to reproduce the uncalibrated
 experiment with power-5 content similarity and event counts for reliability.
+
+Every HAC SID bundle includes `sid_length_analysis.csv`. It reports catalog-wide
+mean, median, minimum, maximum, and 95th-percentile SID length for the
+uncompressed tree and P5 through P100 in steps of 5. The exporter reuses the
+same fitted tree for the sweep and marks the row used by the SID index. A
+custom export percentile is included even when it falls outside the sweep
+grid. Collaborative rows include the two-token fallback SIDs.
 
 ## Reproducing Experiments
 
