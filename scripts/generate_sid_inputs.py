@@ -265,6 +265,8 @@ def main():
     )
     parser.add_argument("--input-dir", type=Path, required=True, help="Directory with the matching item and interaction JSON files")
     parser.add_argument("--output-dir", type=Path, help="New or empty directory for the four exported files")
+    parser.add_argument("--hac-analysis-only", action="store_true",
+                        help="Write the HAC percentile sweep to analysis/ without exporting a SID bundle")
     parser.add_argument("--device", help="PyTorch device, defaults to CUDA when available or CPU")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--epochs", type=int, default=20000)
@@ -296,6 +298,10 @@ def main():
     args = parser.parse_args()
     uses_hac_content = args.tokenizer in {"content_hac", "hybrid_hac"}
     is_hac = args.tokenizer == "cosine_hac" or uses_hac_content
+    if args.hac_analysis_only and (
+        not is_hac or args.output_dir is not None or args.hac_gap_percentile is not None or args.hac_no_compression
+    ):
+        parser.error("--hac-analysis-only requires a HAC tokenizer and runs the full sweep without SID export options")
     calibrated = args.tokenizer == "hybrid_hac" and args.hac_hybrid_percentile_calibration is not False
     if args.hac_similarity_power is not None and (
         not uses_hac_content or not 0 < args.hac_similarity_power < float("inf")
@@ -321,7 +327,7 @@ def main():
         parser.error("--hac-gap-percentile requires a HAC tokenizer and a percentile between 0 and 100")
     if args.hac_no_compression and not is_hac:
         parser.error("--hac-no-compression requires a HAC tokenizer")
-    if is_hac and not args.hac_no_compression and args.hac_gap_percentile is None:
+    if is_hac and not args.hac_analysis_only and not args.hac_no_compression and args.hac_gap_percentile is None:
         args.hac_gap_percentile = 5
     if args.recursive_factor is None:
         args.recursive_factor = 10 if args.adaptive_branching else 6
@@ -354,6 +360,7 @@ def main():
     shared_analysis = None
     if args.tokenizer == "hybrid_hac":
         output_name += f"_tau{hybrid_tau:g}_beta{hybrid_beta:g}"
+    if args.tokenizer == "hybrid_hac" or args.hac_analysis_only:
         shared_analysis = REPO_ROOT / "analysis" / f"{output_name}_sid_length_analysis.csv"
     if args.adaptive_branching:
         output_name += "_adaptive_branch"
@@ -362,7 +369,9 @@ def main():
     if args.adaptive_leaf_size is not None or is_hac:
         output_name += "_varlen"
     output_dir = args.output_dir or REPO_ROOT / "data" / output_name
-    if output_dir.exists() and (not output_dir.is_dir() or any(output_dir.iterdir())):
+    if not args.hac_analysis_only and output_dir.exists() and (
+        not output_dir.is_dir() or any(output_dir.iterdir())
+    ):
         parser.error(f"output directory must be new or empty: {output_dir}")
 
     items_path = args.input_dir / f"{args.dataset}.item.json"
@@ -415,18 +424,24 @@ def main():
                     if not calibrated:
                         source_args.append("--no-hybrid-percentile-calibration")
                 hac_args = []
+                if not args.hac_analysis_only:
+                    hac_args.extend(["--output", str(index_path)])
                 if args.hac_gap_percentile is not None:
-                    hac_args = ["--gap-percentile", str(args.hac_gap_percentile)]
+                    hac_args.extend(["--gap-percentile", str(args.hac_gap_percentile)])
                 subprocess.run(
                     [
                         sys.executable, "-u", "-m", "gensid.cosine_cooccurrence_hac",
-                        "--num-items", str(len(item_ids)), "--output", str(index_path),
+                        "--num-items", str(len(item_ids)),
                         "--analysis-csv", str(analysis_csv),
                         *source_args, *hac_args,
                     ],
                     cwd=REPO_ROOT,
                     check=True,
                 )
+                if args.hac_analysis_only:
+                    save_shared_analysis(analysis_csv, shared_analysis)
+                    print(f"SID length sweep: {shared_analysis}")
+                    return
                 row_index = load_json(index_path)
             elif args.tokenizer == "rqvae":
                 row_index = train_rqvae(args, embeddings_path, histories_path, work_dir, device)

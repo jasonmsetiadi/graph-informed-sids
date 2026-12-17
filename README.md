@@ -197,6 +197,10 @@ Content and collaborative HAC write `sid_length_analysis.csv` into each
 bundle, with a row marked for the exported percentile. Collaborative rows
 include the two-token fallback SIDs.
 
+To run just the sweep, add `--hac-analysis-only` with `cosine_hac`,
+`content_hac`, or `hybrid_hac`. This fits the tree and writes a standalone
+CSV under `analysis/`. It can run alongside an existing SID bundle.
+
 Content and hybrid HAC share a cache of clipped item-pair cosine scores under
 `cache/sid_inputs/<dataset>/content_pair_scores/`. The cache is keyed by the
 embedding file contents and stores eight bytes per distinct item pair.

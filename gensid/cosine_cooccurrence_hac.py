@@ -98,6 +98,7 @@ def build_sid_index(
     gap_percentile: float | None = None,
     *,
     analysis_csv: Path | None = None,
+    analysis_only: bool = False,
 ) -> dict[str, list[str]]:
     item_users = training_item_users(histories, num_items)
     observed_mask = item_users.getnnz(axis=1) > 0
@@ -106,7 +107,7 @@ def build_sid_index(
     print(f"Cosine co-occurrence HAC: {len(observed):,} observed items, {len(unobserved):,} outside training.", flush=True)
     return build_tree_sid_index(
         condensed_cosine_distances(item_users[observed]), observed, gap_percentile, unobserved,
-        analysis_csv=analysis_csv,
+        analysis_csv=analysis_csv, analysis_only=analysis_only,
     )
 
 
@@ -117,13 +118,14 @@ def build_content_sid_index(
     similarity_power: float = DEFAULT_CONTENT_HAC_POWER,
     analysis_csv: Path | None = None,
     content_pair_cache: Path | None = None,
+    analysis_only: bool = False,
 ) -> dict[str, list[str]]:
     validate_content_embeddings(embeddings, similarity_power)
     print(f"Content HAC: {len(embeddings):,} catalog items, similarity power {similarity_power:g}.", flush=True)
     return build_tree_sid_index(
         content_cosine_distances(embeddings, similarity_power, content_pair_cache),
         np.arange(len(embeddings)), gap_percentile,
-        analysis_csv=analysis_csv,
+        analysis_csv=analysis_csv, analysis_only=analysis_only,
     )
 
 
@@ -309,6 +311,7 @@ def build_tree_sid_index(
     *,
     analysis_csv: Path | None = None,
     analysis_sweep_only: bool = False,
+    analysis_only: bool = False,
 ) -> dict[str, list[str]]:
     n = len(clustered_items)
     root = 2 * n - 2
@@ -316,16 +319,22 @@ def build_tree_sid_index(
     if n > 1:
         merges = linkage(distances, method="average")
         del distances
+    if analysis_csv is not None:
+        unclustered_items = tuple(unclustered_items)
+        write_sid_length_analysis(
+            analysis_csv, merges, n, len(unclustered_items), gap_percentile,
+            sweep_only=analysis_sweep_only or analysis_only,
+        )
+    if analysis_only:
+        return {}
+
+    if merges is not None:
         tree, threshold = hac_tree(merges, gap_percentile)
         if threshold is not None:
             print(f"HAC height-gap threshold at P{gap_percentile:g}: {threshold:.6g}.", flush=True)
 
     reserved = len(tree[root]) if n > 1 else 2
     index = {str(item): [f"<a_{reserved}>", f"<b_{rank}>"] for rank, item in enumerate(unclustered_items)}
-    if analysis_csv is not None:
-        write_sid_length_analysis(
-            analysis_csv, merges, n, len(index), gap_percentile, sweep_only=analysis_sweep_only,
-        )
     if n <= 1:
         if n == 1:
             index[str(clustered_items[0])] = ["<a_0>"]
@@ -358,7 +367,7 @@ def main() -> None:
     parser.add_argument("--embeddings", type=Path, help="NumPy embeddings in catalog row order")
     parser.add_argument("--content-pair-cache-dir", type=Path, help="Cache directory for clipped content cosine scores")
     parser.add_argument("--num-items", type=int, required=True)
-    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--output", type=Path, help="Write an item-to-SID index")
     parser.add_argument("--analysis-csv", type=Path, help="Write a SID length sweep CSV")
     parser.add_argument("--analysis-sweep-only", action="store_true",
                         help="Write a hybrid analysis CSV independent of the exported compression percentile")
@@ -372,6 +381,9 @@ def main() -> None:
     calibration.add_argument("--no-hybrid-percentile-calibration", dest="hybrid_percentile_calibration",
                              action="store_false", help="Use uncalibrated hybrid similarities")
     args = parser.parse_args()
+    analysis_only = args.output is None
+    if analysis_only and args.analysis_csv is None:
+        parser.error("provide --output, --analysis-csv, or both")
     if args.interactions is None and args.embeddings is None:
         parser.error("provide --interactions, --embeddings, or both for hybrid HAC")
     if args.content_pair_cache_dir is not None and args.embeddings is None:
@@ -416,17 +428,20 @@ def main() -> None:
                     calibrate_percentiles=calibrated, content_pair_cache=content_pair_cache,
                 ),
                 np.arange(args.num_items), args.gap_percentile, analysis_csv=args.analysis_csv,
-                analysis_sweep_only=args.analysis_sweep_only,
+                analysis_sweep_only=args.analysis_sweep_only, analysis_only=analysis_only,
             )
         else:
             index = build_content_sid_index(
                 embeddings, args.gap_percentile, similarity_power=power, analysis_csv=args.analysis_csv,
-                content_pair_cache=content_pair_cache,
+                content_pair_cache=content_pair_cache, analysis_only=analysis_only,
             )
     else:
-        index = build_sid_index(histories, args.num_items, args.gap_percentile, analysis_csv=args.analysis_csv)
-    with args.output.open("w", encoding="utf-8") as output:
-        json.dump(index, output)
+        index = build_sid_index(
+            histories, args.num_items, args.gap_percentile, analysis_csv=args.analysis_csv, analysis_only=analysis_only,
+        )
+    if args.output is not None:
+        with args.output.open("w", encoding="utf-8") as output:
+            json.dump(index, output)
 
 
 if __name__ == "__main__":
