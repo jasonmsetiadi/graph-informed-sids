@@ -389,8 +389,10 @@ def main():
                 analysis_csv = work_dir / "sid_length_analysis.csv"
                 source_args = []
                 if uses_hac_content:
+                    pair_cache = REPO_ROOT / "cache" / "sid_inputs" / args.dataset / "content_pair_scores"
                     source_args.extend([
                         "--embeddings", str(embeddings_path), "--similarity-power", str(content_power),
+                        "--content-pair-cache-dir", str(pair_cache),
                     ])
                 if histories_path is not None:
                     source_args.extend(["--interactions", str(histories_path)])

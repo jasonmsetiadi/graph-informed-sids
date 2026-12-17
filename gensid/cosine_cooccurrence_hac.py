@@ -2,11 +2,14 @@
 
 import argparse
 import csv
+import hashlib
 import json
 from collections.abc import Iterable
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
+import scipy
 from scipy.cluster.hierarchy import linkage
 from scipy.sparse import csr_matrix
 from scipy.spatial.distance import pdist
@@ -113,11 +116,13 @@ def build_content_sid_index(
     *,
     similarity_power: float = DEFAULT_CONTENT_HAC_POWER,
     analysis_csv: Path | None = None,
+    content_pair_cache: Path | None = None,
 ) -> dict[str, list[str]]:
     validate_content_embeddings(embeddings, similarity_power)
     print(f"Content HAC: {len(embeddings):,} catalog items, similarity power {similarity_power:g}.", flush=True)
     return build_tree_sid_index(
-        content_cosine_distances(embeddings, similarity_power), np.arange(len(embeddings)), gap_percentile,
+        content_cosine_distances(embeddings, similarity_power, content_pair_cache),
+        np.arange(len(embeddings)), gap_percentile,
         analysis_csv=analysis_csv,
     )
 
@@ -132,22 +137,57 @@ def validate_content_embeddings(embeddings: np.ndarray, similarity_power: float)
         raise ValueError(f"Cosine distance is undefined for the zero embedding at item row {zero_rows[0]}.")
 
 
-def clipped_content_cosines(embeddings: np.ndarray) -> np.ndarray:
+def content_pair_cache_path(cache_dir: Path, embeddings_path: Path) -> Path:
+    signature = f"clipped-cosine-v1:{np.__version__}:{scipy.__version__}"
+    digest = hashlib.sha256(signature.encode())
+    with embeddings_path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return cache_dir / f"{digest.hexdigest()}.npy"
+
+
+def clipped_content_cosines(embeddings: np.ndarray, cache_path: Path | None = None) -> np.ndarray:
+    if cache_path is not None:
+        n = len(embeddings)
+        try:
+            with cache_path.open("rb") as stream:
+                scores = np.load(stream, allow_pickle=False)
+            if (
+                isinstance(scores, np.ndarray)
+                and scores.shape == (n * (n - 1) // 2,)
+                and scores.dtype == np.float64
+                and np.isfinite(scores).all()
+            ):
+                print(f"Using cached content pair scores from {cache_path}.", flush=True)
+                return scores
+        except (OSError, ValueError, EOFError):
+            pass
+
     similarities = pdist(embeddings, metric="cosine")
     # Avoid allocating another condensed distance array.
     np.subtract(1.0, similarities, out=similarities)
-    return np.clip(similarities, 0.0, 1.0, out=similarities)
+    np.clip(similarities, 0.0, 1.0, out=similarities)
+    if cache_path is not None:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=cache_path.parent, prefix=".content-pairs-") as staging:
+            temporary = Path(staging) / cache_path.name
+            np.save(temporary, similarities, allow_pickle=False)
+            temporary.replace(cache_path)
+        print(f"Cached content pair scores at {cache_path}.", flush=True)
+    return similarities
 
 
-def content_cosine_distances(embeddings: np.ndarray, similarity_power: float) -> np.ndarray:
-    distances = clipped_content_cosines(embeddings)
+def content_cosine_distances(
+    embeddings: np.ndarray, similarity_power: float, cache_path: Path | None = None,
+) -> np.ndarray:
+    distances = clipped_content_cosines(embeddings, cache_path)
     np.power(distances, similarity_power, out=distances)
     np.subtract(1.0, distances, out=distances)
     return distances
 
 
-def calibrated_content_distances(embeddings: np.ndarray) -> np.ndarray:
-    distances = clipped_content_cosines(embeddings)
+def calibrated_content_distances(embeddings: np.ndarray, cache_path: Path | None = None) -> np.ndarray:
+    distances = clipped_content_cosines(embeddings, cache_path)
     reference = np.sort(distances)
     reference = reference[np.searchsorted(reference, 0.0, side="right"):]
     if reference.size:
@@ -166,6 +206,7 @@ def hybrid_cosine_distances(
     beta: float = DEFAULT_HYBRID_BETA,
     similarity_power: float | None = None,
     calibrate_percentiles: bool = True,
+    content_pair_cache: Path | None = None,
 ) -> np.ndarray:
     """Blend shared-user and content signals with adaptive reliability."""
     if similarity_power is None:
@@ -181,7 +222,7 @@ def hybrid_cosine_distances(
     collaborative_reference = None
     if calibrate_percentiles:
         counts = item_users.getnnz(axis=1)
-        distances = calibrated_content_distances(embeddings)
+        distances = calibrated_content_distances(embeddings, content_pair_cache)
         chunks = [cosine for _, _, cosine in shared_user_cosines(item_users) if cosine.size]
         if chunks:
             collaborative_reference = np.concatenate(chunks)
@@ -190,7 +231,7 @@ def hybrid_cosine_distances(
     else:
         train_items = (item for items in histories.values() for item in items[:-2])
         counts = np.bincount(np.fromiter(train_items, dtype=np.int64), minlength=n)
-        distances = content_cosine_distances(embeddings, similarity_power)
+        distances = content_cosine_distances(embeddings, similarity_power, content_pair_cache)
     reliability = np.sqrt(counts / (counts + tau))
     # Start with zero collaborative similarity for every pair. Update only
     # pairs with shared users afterwards, using the same condensed buffer.
@@ -308,6 +349,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--interactions", type=Path, help="Histories using zero-based catalog rows")
     parser.add_argument("--embeddings", type=Path, help="NumPy embeddings in catalog row order")
+    parser.add_argument("--content-pair-cache-dir", type=Path, help="Cache directory for clipped content cosine scores")
     parser.add_argument("--num-items", type=int, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--analysis-csv", type=Path, help="Write a SID length sweep CSV")
@@ -323,6 +365,8 @@ def main() -> None:
     args = parser.parse_args()
     if args.interactions is None and args.embeddings is None:
         parser.error("provide --interactions, --embeddings, or both for hybrid HAC")
+    if args.content_pair_cache_dir is not None and args.embeddings is None:
+        parser.error("--content-pair-cache-dir requires --embeddings")
     hybrid = args.interactions is not None and args.embeddings is not None
     calibrated = hybrid and args.hybrid_percentile_calibration is not False
     if not hybrid and (
@@ -346,6 +390,9 @@ def main() -> None:
             parser.error(f"--embeddings must have {args.num_items} rows, one per catalog item")
         default_power = 1 if calibrated else DEFAULT_CONTENT_HAC_POWER
         power = default_power if args.similarity_power is None else args.similarity_power
+        content_pair_cache = None
+        if args.content_pair_cache_dir is not None:
+            content_pair_cache = content_pair_cache_path(args.content_pair_cache_dir, args.embeddings)
         if hybrid:
             tau = DEFAULT_HYBRID_TAU if args.hybrid_tau is None else args.hybrid_tau
             beta = DEFAULT_HYBRID_BETA if args.hybrid_beta is None else args.hybrid_beta
@@ -355,13 +402,14 @@ def main() -> None:
             index = build_tree_sid_index(
                 hybrid_cosine_distances(
                     histories, embeddings, tau=tau, beta=beta, similarity_power=power,
-                    calibrate_percentiles=calibrated,
+                    calibrate_percentiles=calibrated, content_pair_cache=content_pair_cache,
                 ),
                 np.arange(args.num_items), args.gap_percentile, analysis_csv=args.analysis_csv,
             )
         else:
             index = build_content_sid_index(
                 embeddings, args.gap_percentile, similarity_power=power, analysis_csv=args.analysis_csv,
+                content_pair_cache=content_pair_cache,
             )
     else:
         index = build_sid_index(histories, args.num_items, args.gap_percentile, analysis_csv=args.analysis_csv)

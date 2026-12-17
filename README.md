@@ -194,6 +194,12 @@ same fitted tree for the sweep and marks the row used by the SID index. A
 custom export percentile is included even when it falls outside the sweep
 grid. Collaborative rows include the two-token fallback SIDs.
 
+Content and hybrid HAC share a cache of clipped item-pair cosine scores under
+`cache/sid_inputs/<dataset>/content_pair_scores/`. The cache is keyed by the
+embedding file contents and stores eight bytes per distinct item pair.
+The exporter applies power transforms or calibration after loading those
+scores. Each export fits a fresh linkage tree from its configured distances.
+
 ## Reproducing Experiments
 
 The MIND dataset requires signing Microsoft's license terms, and Yelp 2018 is only available via Kaggle. Download both manually and place them under `cache/{dataset}/raw/`. The dataset classes handle processing the raw files.
