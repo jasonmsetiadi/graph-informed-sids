@@ -166,6 +166,27 @@ FLAN-T5-XL matrix in numeric item ID order. Every catalog item gets a tree path,
 including items absent from training. The interaction file is used to build
 the downstream training inputs.
 
+Adaptive hybrid HAC blends cosine similarity between binary training-user
+vectors with clipped content cosine. By default, both positive scores are
+converted to empirical percentile ranks over unordered catalog pairs before
+fusion. The percentile is the fraction of positive scores at or below the
+pair's score in that modality. Zeros stay at zero. For an item with `n`
+distinct training users, reliability is `r = n / (n + tau)`. A pair's
+collaborative weight is `beta * sqrt(r_i * r_j)`, and the remaining weight
+goes to content. Pairs with a cold-start item use the full calibrated content
+score. Both collaborative scores and reliability use training histories with
+each user's last two interactions held out.
+
+```shell
+python scripts/generate_sid_inputs.py --dataset Beauty --tokenizer hybrid_hac \
+  --input-dir data/Beauty
+```
+
+The default output is `data/Beauty_hybrid_hac_percentile_tau30_beta1_gap_p5_varlen/`.
+Use `--hac-hybrid-tau` or `--hac-hybrid-beta` to change the fusion weights.
+Use `--no-hac-hybrid-percentile-calibration` to reproduce the uncalibrated
+experiment with power-5 content similarity and event counts for reliability.
+
 ## Reproducing Experiments
 
 The MIND dataset requires signing Microsoft's license terms, and Yelp 2018 is only available via Kaggle. Download both manually and place them under `cache/{dataset}/raw/`. The dataset classes handle processing the raw files.

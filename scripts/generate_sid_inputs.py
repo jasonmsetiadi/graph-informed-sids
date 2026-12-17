@@ -247,7 +247,7 @@ def main():
     parser.add_argument(
         "--tokenizer",
         type=str.lower,
-        choices=["rqvae", "recursive_kmeans", "recdmon", "cosine_hac", "content_hac"],
+        choices=["rqvae", "recursive_kmeans", "recdmon", "cosine_hac", "content_hac", "hybrid_hac"],
         required=True,
     )
     parser.add_argument("--input-dir", type=Path, required=True, help="Directory with the matching item and interaction JSON files")
@@ -257,7 +257,19 @@ def main():
     parser.add_argument("--epochs", type=int, default=20000)
     parser.add_argument("--embeddings-path", type=Path, help="Existing FLAN-T5-XL .npy matrix, sorted by numeric item ID")
     parser.add_argument(
-        "--hac-similarity-power", type=float, help="Exponent for content HAC cosine similarity (default: 5)",
+        "--hac-similarity-power", type=float,
+        help="Content cosine exponent (5 without calibration, 1 with calibration)",
+    )
+    parser.add_argument("--hac-hybrid-tau", type=float, help="Hybrid HAC interaction-count smoothing (default: 30)")
+    parser.add_argument("--hac-hybrid-beta", type=float, help="Hybrid HAC maximum collaborative weight (default: 1)")
+    calibration = parser.add_mutually_exclusive_group()
+    calibration.add_argument(
+        "--hac-hybrid-percentile-calibration", action="store_true", default=None,
+        help="Calibrate positive similarities before hybrid fusion (default)",
+    )
+    calibration.add_argument(
+        "--no-hac-hybrid-percentile-calibration", dest="hac_hybrid_percentile_calibration", action="store_false",
+        help="Use uncalibrated hybrid similarities",
     )
     hac_compression = parser.add_mutually_exclusive_group()
     hac_compression.add_argument("--hac-gap-percentile", type=float, help="Cosine HAC height-gap percentile (default: 5)")
@@ -269,18 +281,33 @@ def main():
     parser.add_argument("--adaptive-branching", action="store_true", help="Choose branch counts by K-means silhouette or RecDMoN modularity")
     parser.add_argument("--branch-selection-epochs", type=int, default=50, help="Screening epochs per RecDMoN candidate")
     args = parser.parse_args()
-    is_hac = args.tokenizer in {"cosine_hac", "content_hac"}
+    uses_hac_content = args.tokenizer in {"content_hac", "hybrid_hac"}
+    is_hac = args.tokenizer == "cosine_hac" or uses_hac_content
+    calibrated = args.tokenizer == "hybrid_hac" and args.hac_hybrid_percentile_calibration is not False
     if args.hac_similarity_power is not None and (
-        args.tokenizer != "content_hac" or not 0 < args.hac_similarity_power < float("inf")
+        not uses_hac_content or not 0 < args.hac_similarity_power < float("inf")
     ):
-        parser.error("--hac-similarity-power requires content_hac and a positive finite value")
-    content_power = 5 if args.hac_similarity_power is None else args.hac_similarity_power
+        parser.error("--hac-similarity-power requires content_hac or hybrid_hac and a positive finite value")
+    default_power = 1 if calibrated else 5
+    content_power = default_power if args.hac_similarity_power is None else args.hac_similarity_power
+    if args.tokenizer != "hybrid_hac" and (
+        args.hac_hybrid_tau is not None
+        or args.hac_hybrid_beta is not None
+        or args.hac_hybrid_percentile_calibration is not None
+    ):
+        parser.error("hybrid HAC settings require --tokenizer hybrid_hac")
+    if calibrated and content_power != 1:
+        parser.error("percentile calibration uses --hac-similarity-power 1")
+    hybrid_tau = 30.0 if args.hac_hybrid_tau is None else args.hac_hybrid_tau
+    hybrid_beta = 1.0 if args.hac_hybrid_beta is None else args.hac_hybrid_beta
+    if not 0 < hybrid_tau < float("inf") or not 0 <= hybrid_beta <= 1:
+        parser.error("--hac-hybrid-tau must be positive and finite and --hac-hybrid-beta must be between 0 and 1")
     if args.hac_gap_percentile is not None and (
         not is_hac or not 0 <= args.hac_gap_percentile <= 100
     ):
-        parser.error("--hac-gap-percentile requires cosine_hac or content_hac and a percentile between 0 and 100")
+        parser.error("--hac-gap-percentile requires a HAC tokenizer and a percentile between 0 and 100")
     if args.hac_no_compression and not is_hac:
-        parser.error("--hac-no-compression requires cosine_hac or content_hac")
+        parser.error("--hac-no-compression requires a HAC tokenizer")
     if is_hac and not args.hac_no_compression and args.hac_gap_percentile is None:
         args.hac_gap_percentile = 5
     if args.recursive_factor is None:
@@ -307,8 +334,12 @@ def main():
             parser.error("--branch-selection-epochs must be positive for adaptive RecDMoN")
 
     output_name = f"{args.dataset}_{args.tokenizer}"
-    if args.tokenizer == "content_hac":
+    if calibrated:
+        output_name += "_percentile"
+    elif uses_hac_content:
         output_name += f"_power{content_power:g}"
+    if args.tokenizer == "hybrid_hac":
+        output_name += f"_tau{hybrid_tau:g}_beta{hybrid_beta:g}"
     if args.adaptive_branching:
         output_name += "_adaptive_branch"
     if args.hac_gap_percentile is not None:
@@ -345,19 +376,24 @@ def main():
         with TemporaryDirectory(prefix=f"{args.tokenizer}-") as temporary:
             work_dir = Path(temporary)
             histories_path = None
-            if args.tokenizer in {"rqvae", "recdmon", "cosine_hac"}:
+            if args.tokenizer in {"rqvae", "recdmon", "cosine_hac", "hybrid_hac"}:
                 cache = work_dir / "cache" / "gensid" / args.dataset
                 cache.mkdir(parents=True)
                 histories_path = cache / f"{args.dataset}.inter.json"
                 prepare_row_histories(interactions, item_ids, histories_path)
             if is_hac:
                 index_path = work_dir / "index.json"
-                if args.tokenizer == "content_hac":
-                    source_args = [
+                source_args = []
+                if uses_hac_content:
+                    source_args.extend([
                         "--embeddings", str(embeddings_path), "--similarity-power", str(content_power),
-                    ]
-                else:
-                    source_args = ["--interactions", str(histories_path)]
+                    ])
+                if histories_path is not None:
+                    source_args.extend(["--interactions", str(histories_path)])
+                if args.tokenizer == "hybrid_hac":
+                    source_args.extend(["--hybrid-tau", str(hybrid_tau), "--hybrid-beta", str(hybrid_beta)])
+                    if not calibrated:
+                        source_args.append("--no-hybrid-percentile-calibration")
                 hac_args = []
                 if args.hac_gap_percentile is not None:
                     hac_args = ["--gap-percentile", str(args.hac_gap_percentile)]

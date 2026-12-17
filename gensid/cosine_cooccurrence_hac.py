@@ -14,6 +14,8 @@ from gensid.generate_graph_cluster_indices import make_default_prefixes
 
 
 DEFAULT_CONTENT_HAC_POWER = 5
+DEFAULT_HYBRID_TAU = 30.0
+DEFAULT_HYBRID_BETA = 1.0
 
 
 def training_item_users(histories: dict[str, list[int]], num_items: int) -> csr_matrix:
@@ -32,8 +34,17 @@ def training_item_users(histories: dict[str, list[int]], num_items: int) -> csr_
 def condensed_cosine_distances(item_users: csr_matrix) -> np.ndarray:
     """Compute distances for observed items in SciPy's condensed row order."""
     n = item_users.shape[0]
-    user_counts = item_users.getnnz(axis=1).astype(np.float64)
     distances = np.ones(n * (n - 1) // 2, dtype=np.float64)
+    for rows, columns, cosine in shared_user_cosines(item_users):
+        offsets = n * rows - rows * (rows + 1) // 2 + columns - rows - 1
+        distances[offsets] = np.clip(1.0 - cosine, 0.0, 1.0)
+    return distances
+
+
+def shared_user_cosines(item_users: csr_matrix) -> Iterable[tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    """Yield upper-triangular pairs with at least one common training user."""
+    n = item_users.shape[0]
+    user_counts = item_users.getnnz(axis=1).astype(np.float64)
     users_by_item = item_users.T.tocsr()
 
     # Keep temporary co-occurrences sparse and limit them to a block of item rows.
@@ -44,10 +55,8 @@ def condensed_cosine_distances(item_users: csr_matrix) -> np.ndarray:
         columns = cooccurrences.col
         upper = rows < columns
         rows, columns = rows[upper], columns[upper]
-        offsets = n * rows - rows * (rows + 1) // 2 + columns - rows - 1
         cosine = cooccurrences.data[upper] / np.sqrt(user_counts[rows] * user_counts[columns])
-        distances[offsets] = np.clip(1.0 - cosine, 0.0, 1.0)
-    return distances
+        yield rows, columns, cosine
 
 
 def compress_tree(merges: np.ndarray, percentile: float) -> tuple[dict[int, list[int]], float]:
@@ -98,6 +107,14 @@ def build_content_sid_index(
     *,
     similarity_power: float = DEFAULT_CONTENT_HAC_POWER,
 ) -> dict[str, list[str]]:
+    validate_content_embeddings(embeddings, similarity_power)
+    print(f"Content HAC: {len(embeddings):,} catalog items, similarity power {similarity_power:g}.", flush=True)
+    return build_tree_sid_index(
+        content_cosine_distances(embeddings, similarity_power), np.arange(len(embeddings)), gap_percentile,
+    )
+
+
+def validate_content_embeddings(embeddings: np.ndarray, similarity_power: float) -> None:
     if embeddings.ndim != 2 or not np.isfinite(embeddings).all():
         raise ValueError("Content HAC requires a finite two-dimensional item embedding matrix.")
     if not 0 < similarity_power < float("inf"):
@@ -105,20 +122,84 @@ def build_content_sid_index(
     zero_rows = np.flatnonzero(~np.any(embeddings, axis=1))
     if zero_rows.size:
         raise ValueError(f"Cosine distance is undefined for the zero embedding at item row {zero_rows[0]}.")
-    print(f"Content HAC: {len(embeddings):,} catalog items, similarity power {similarity_power:g}.", flush=True)
-    return build_tree_sid_index(
-        content_cosine_distances(embeddings, similarity_power), np.arange(len(embeddings)), gap_percentile,
-    )
+
+
+def clipped_content_cosines(embeddings: np.ndarray) -> np.ndarray:
+    similarities = pdist(embeddings, metric="cosine")
+    # Avoid allocating another condensed distance array.
+    np.subtract(1.0, similarities, out=similarities)
+    return np.clip(similarities, 0.0, 1.0, out=similarities)
 
 
 def content_cosine_distances(embeddings: np.ndarray, similarity_power: float) -> np.ndarray:
-    distances = pdist(embeddings, metric="cosine")
-    # Avoid allocating another condensed distance array.
-    np.subtract(1.0, distances, out=distances)
-    np.clip(distances, 0.0, 1.0, out=distances)
+    distances = clipped_content_cosines(embeddings)
     np.power(distances, similarity_power, out=distances)
     np.subtract(1.0, distances, out=distances)
     return distances
+
+
+def calibrated_content_distances(embeddings: np.ndarray) -> np.ndarray:
+    distances = clipped_content_cosines(embeddings)
+    reference = np.sort(distances)
+    reference = reference[np.searchsorted(reference, 0.0, side="right"):]
+    if reference.size:
+        block_size = 1_000_000
+        for start in range(0, distances.size, block_size):
+            scores = distances[start:start + block_size]
+            scores[:] = np.searchsorted(reference, scores, side="right") / reference.size
+    return np.subtract(1.0, distances, out=distances)
+
+
+def hybrid_cosine_distances(
+    histories: dict[str, list[int]],
+    embeddings: np.ndarray,
+    *,
+    tau: float = DEFAULT_HYBRID_TAU,
+    beta: float = DEFAULT_HYBRID_BETA,
+    similarity_power: float | None = None,
+    calibrate_percentiles: bool = True,
+) -> np.ndarray:
+    """Blend shared-user and content signals with adaptive reliability."""
+    if similarity_power is None:
+        similarity_power = 1.0 if calibrate_percentiles else DEFAULT_CONTENT_HAC_POWER
+    if calibrate_percentiles and similarity_power != 1:
+        raise ValueError("Percentile calibration uses unpowered content cosine.")
+    validate_content_embeddings(embeddings, similarity_power)
+    if not 0 < tau < float("inf") or not 0 <= beta <= 1:
+        raise ValueError("Hybrid HAC requires finite tau > 0 and beta in [0, 1].")
+
+    n = len(embeddings)
+    item_users = training_item_users(histories, n)
+    collaborative_reference = None
+    if calibrate_percentiles:
+        counts = item_users.getnnz(axis=1)
+        distances = calibrated_content_distances(embeddings)
+        chunks = [cosine for _, _, cosine in shared_user_cosines(item_users) if cosine.size]
+        if chunks:
+            collaborative_reference = np.concatenate(chunks)
+            collaborative_reference.sort()
+            del chunks
+    else:
+        train_items = (item for items in histories.values() for item in items[:-2])
+        counts = np.bincount(np.fromiter(train_items, dtype=np.int64), minlength=n)
+        distances = content_cosine_distances(embeddings, similarity_power)
+    reliability = np.sqrt(counts / (counts + tau))
+    # Start with zero collaborative similarity for every pair. Update only
+    # pairs with shared users afterwards, using the same condensed buffer.
+    offset = 0
+    for row in range(n - 1):
+        width = n - row - 1
+        row_distances = distances[offset:offset + width]
+        weights = beta * reliability[row] * reliability[row + 1:]
+        row_distances += weights * (1.0 - row_distances)
+        offset += width
+
+    for rows, columns, cosine in shared_user_cosines(item_users):
+        if collaborative_reference is not None:
+            cosine = np.searchsorted(collaborative_reference, cosine, side="right") / collaborative_reference.size
+        offsets = n * rows - rows * (rows + 1) // 2 + columns - rows - 1
+        distances[offsets] -= beta * reliability[rows] * reliability[columns] * cosine
+    return np.clip(distances, 0.0, 1.0, out=distances)
 
 
 def build_tree_sid_index(
@@ -168,29 +249,61 @@ def build_tree_sid_index(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    source = parser.add_mutually_exclusive_group(required=True)
-    source.add_argument("--interactions", type=Path, help="Histories using zero-based catalog rows")
-    source.add_argument("--embeddings", type=Path, help="NumPy embeddings in catalog row order")
+    parser.add_argument("--interactions", type=Path, help="Histories using zero-based catalog rows")
+    parser.add_argument("--embeddings", type=Path, help="NumPy embeddings in catalog row order")
     parser.add_argument("--num-items", type=int, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--gap-percentile", type=float, help="Percentile of positive linkage height gaps")
     parser.add_argument("--similarity-power", type=float, help="Exponent for content cosine similarity (default: 5)")
+    parser.add_argument("--hybrid-tau", type=float, help="Interaction-count reliability smoothing (default: 30)")
+    parser.add_argument("--hybrid-beta", type=float, help="Maximum collaborative weight (default: 1)")
+    calibration = parser.add_mutually_exclusive_group()
+    calibration.add_argument("--hybrid-percentile-calibration", action="store_true", default=None,
+                             help="Calibrate both positive hybrid scores with empirical percentiles (default)")
+    calibration.add_argument("--no-hybrid-percentile-calibration", dest="hybrid_percentile_calibration",
+                             action="store_false", help="Use uncalibrated hybrid similarities")
     args = parser.parse_args()
+    if args.interactions is None and args.embeddings is None:
+        parser.error("provide --interactions, --embeddings, or both for hybrid HAC")
+    hybrid = args.interactions is not None and args.embeddings is not None
+    calibrated = hybrid and args.hybrid_percentile_calibration is not False
+    if not hybrid and (
+        args.hybrid_tau is not None or args.hybrid_beta is not None or args.hybrid_percentile_calibration is not None
+    ):
+        parser.error("hybrid settings require both --interactions and --embeddings")
+    if calibrated and args.similarity_power not in (None, 1):
+        parser.error("percentile calibration uses --similarity-power 1")
     if args.gap_percentile is not None and not 0 <= args.gap_percentile <= 100:
         parser.error("--gap-percentile must be between 0 and 100")
     if args.similarity_power is not None and (
         args.embeddings is None or not 0 < args.similarity_power < float("inf")
     ):
         parser.error("--similarity-power requires --embeddings and a positive finite value")
+    if args.interactions is not None:
+        with args.interactions.open(encoding="utf-8") as interaction_file:
+            histories = json.load(interaction_file)
     if args.embeddings is not None:
         embeddings = np.load(args.embeddings, mmap_mode="r", allow_pickle=False)
         if embeddings.ndim != 2 or embeddings.shape[0] != args.num_items:
             parser.error(f"--embeddings must have {args.num_items} rows, one per catalog item")
-        power = DEFAULT_CONTENT_HAC_POWER if args.similarity_power is None else args.similarity_power
-        index = build_content_sid_index(embeddings, args.gap_percentile, similarity_power=power)
+        default_power = 1 if calibrated else DEFAULT_CONTENT_HAC_POWER
+        power = default_power if args.similarity_power is None else args.similarity_power
+        if hybrid:
+            tau = DEFAULT_HYBRID_TAU if args.hybrid_tau is None else args.hybrid_tau
+            beta = DEFAULT_HYBRID_BETA if args.hybrid_beta is None else args.hybrid_beta
+            print(f"Hybrid HAC: {len(embeddings):,} catalog items, power {power:g}, tau {tau:g}, beta {beta:g}.", flush=True)
+            if calibrated:
+                print("Calibrating positive scores over all catalog pairs with distinct-user reliability.", flush=True)
+            index = build_tree_sid_index(
+                hybrid_cosine_distances(
+                    histories, embeddings, tau=tau, beta=beta, similarity_power=power,
+                    calibrate_percentiles=calibrated,
+                ),
+                np.arange(args.num_items), args.gap_percentile,
+            )
+        else:
+            index = build_content_sid_index(embeddings, args.gap_percentile, similarity_power=power)
     else:
-        with args.interactions.open(encoding="utf-8") as interaction_file:
-            histories = json.load(interaction_file)
         index = build_sid_index(histories, args.num_items, args.gap_percentile)
     with args.output.open("w", encoding="utf-8") as output:
         json.dump(index, output)
