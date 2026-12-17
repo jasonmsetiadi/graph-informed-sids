@@ -187,25 +187,21 @@ Use `--hac-hybrid-tau` or `--hac-hybrid-beta` to change the fusion weights.
 Use `--no-hac-hybrid-percentile-calibration` to reproduce the uncalibrated
 experiment with power-5 content similarity and event counts for reliability.
 
-HAC analysis CSVs report catalog-wide mean, median, minimum, maximum, and
-95th-percentile SID length. Hybrid HAC writes one shared sweep per dataset
-and hybrid configuration under `analysis/`, such as
+Normal HAC generation exports the four SID input files. Run the percentile
+sweep separately with `--hac-analysis-only` and any HAC tokenizer. This
+writes one CSV per dataset and configuration under `analysis/`, such as
 `analysis/Beauty_hybrid_hac_percentile_tau30_beta1_sid_length_analysis.csv`.
-The shared sweep covers the uncompressed tree and P5 through P100 in steps
-of 5. Each hybrid SID bundle's directory name records the exported percentile.
-Content and collaborative HAC write `sid_length_analysis.csv` into each
-bundle, with a row marked for the exported percentile. Collaborative rows
-include the two-token fallback SIDs.
-
-To run just the sweep, add `--hac-analysis-only` with `cosine_hac`,
-`content_hac`, or `hybrid_hac`. This fits the tree and writes a standalone
-CSV under `analysis/`. It can run alongside an existing SID bundle.
+The CSV reports catalog-wide mean, median, minimum, maximum, and
+95th-percentile SID length for the uncompressed tree and P5 through P100
+in steps of 5. Collaborative rows include the two-token fallback SIDs.
+The sweep can run alongside an existing SID bundle.
 
 Content and hybrid HAC share a cache of clipped item-pair cosine scores under
 `cache/sid_inputs/<dataset>/content_pair_scores/`. The cache is keyed by the
 embedding file contents and stores eight bytes per distinct item pair.
 The exporter applies power transforms or calibration after loading those
-scores. Each export fits a fresh linkage tree from its configured distances.
+scores. Each export or analysis run fits a fresh linkage tree from its
+configured distances.
 
 ## Reproducing Experiments
 
