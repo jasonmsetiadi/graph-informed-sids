@@ -167,10 +167,12 @@ including items absent from training. The interaction file is used to build
 the downstream training inputs.
 
 Adaptive hybrid HAC blends cosine similarity between binary training-user
-vectors with clipped content cosine. By default, both positive scores are
-converted to empirical percentile ranks over unordered catalog pairs before
-fusion. The percentile is the fraction of positive scores at or below the
-pair's score in that modality. Zeros stay at zero. For an item with `n`
+vectors with clipped content cosine. By default, the exporter scales each
+modality's scores linearly before fusion. It computes each modality's P95
+among positive scores and uses the smaller P95 as their common anchor. Each
+score is multiplied by the anchor divided by its modality's P95. If either
+modality has no positive scores, both scale factors are 1. This preserves
+relative gaps and keeps zeros at zero. For an item with `n`
 distinct training users, reliability is `r = n / (n + tau)`. A pair's
 collaborative weight is `beta * sqrt(r_i * r_j)`, and the remaining weight
 goes to content. Pairs with a cold-start item use the full calibrated content
@@ -182,15 +184,17 @@ python scripts/generate_sid_inputs.py --dataset Beauty --tokenizer hybrid_hac \
   --input-dir data/Beauty
 ```
 
-The default output is `data/Beauty_hybrid_hac_percentile_tau30_beta1_gap_p5_varlen/`.
+The default output is `data/Beauty_hybrid_hac_linear_p95_power1_tau30_beta1_gap_p5_varlen/`.
 Use `--hac-hybrid-tau` or `--hac-hybrid-beta` to change the fusion weights.
+Use `--hac-hybrid-percentile-calibration` to reproduce the percentile-rank
+experiment.
 Use `--no-hac-hybrid-percentile-calibration` to reproduce the uncalibrated
 experiment with power-5 content similarity and event counts for reliability.
 
 Normal HAC generation exports the four SID input files. Run the percentile
 sweep separately with `--hac-analysis-only` and any HAC tokenizer. This
 writes one CSV per dataset and configuration under `analysis/`, such as
-`analysis/Beauty_hybrid_hac_percentile_tau30_beta1_sid_length_analysis.csv`.
+`analysis/Beauty_hybrid_hac_linear_p95_power1_tau30_beta1_sid_length_analysis.csv`.
 The CSV reports catalog-wide mean, median, minimum, maximum, and
 95th-percentile SID length for the uncompressed tree and P5 through P100
 in steps of 5. Collaborative rows include the two-token fallback SIDs.

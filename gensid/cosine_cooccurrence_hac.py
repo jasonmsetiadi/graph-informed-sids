@@ -7,6 +7,7 @@ import json
 from collections.abc import Iterable
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Literal
 
 import numpy as np
 import scipy
@@ -200,6 +201,19 @@ def calibrated_content_distances(embeddings: np.ndarray, cache_path: Path | None
     return np.subtract(1.0, distances, out=distances)
 
 
+def positive_p95(scores: np.ndarray) -> float:
+    """Return the linear-interpolated P95 of nonzero scores."""
+    positives = np.count_nonzero(scores)
+    if not positives:
+        return 0.0
+    rank = 0.95 * (positives - 1)
+    lower = int(np.floor(rank))
+    start = scores.size - positives
+    left, right = start + lower, start + int(np.ceil(rank))
+    values = np.partition(scores, (left, right))
+    return float(values[left] + (rank - lower) * (values[right] - values[left]))
+
+
 def hybrid_cosine_distances(
     histories: dict[str, list[int]],
     embeddings: np.ndarray,
@@ -207,13 +221,13 @@ def hybrid_cosine_distances(
     tau: float = DEFAULT_HYBRID_TAU,
     beta: float = DEFAULT_HYBRID_BETA,
     similarity_power: float | None = None,
-    calibrate_percentiles: bool = True,
+    calibration: Literal["linear", "percentile", "none"] = "linear",
     content_pair_cache: Path | None = None,
 ) -> np.ndarray:
     """Blend shared-user and content signals with adaptive reliability."""
     if similarity_power is None:
-        similarity_power = 1.0 if calibrate_percentiles else DEFAULT_CONTENT_HAC_POWER
-    if calibrate_percentiles and similarity_power != 1:
+        similarity_power = DEFAULT_CONTENT_HAC_POWER if calibration == "none" else 1.0
+    if calibration == "percentile" and similarity_power != 1:
         raise ValueError("Percentile calibration uses unpowered content cosine.")
     validate_content_embeddings(embeddings, similarity_power)
     if not 0 < tau < float("inf") or not 0 <= beta <= 1:
@@ -221,19 +235,40 @@ def hybrid_cosine_distances(
 
     n = len(embeddings)
     item_users = training_item_users(histories, n)
+    collaborative_scale = 1.0
     collaborative_reference = None
-    if calibrate_percentiles:
-        counts = item_users.getnnz(axis=1)
-        distances = calibrated_content_distances(embeddings, content_pair_cache)
+    if calibration != "none":
         chunks = [cosine for _, _, cosine in shared_user_cosines(item_users) if cosine.size]
         if chunks:
             collaborative_reference = np.concatenate(chunks)
-            collaborative_reference.sort()
             del chunks
-    else:
+    if calibration == "linear":
+        counts = item_users.getnnz(axis=1)
+        distances = clipped_content_cosines(embeddings, content_pair_cache)
+        np.power(distances, similarity_power, out=distances)
+        content_scale = 1.0
+        if collaborative_reference is not None:
+            collaborative_p95 = float(np.percentile(collaborative_reference, 95, overwrite_input=True))
+            content_p95 = positive_p95(distances)
+            if content_p95 > 0:
+                anchor = min(collaborative_p95, content_p95)
+                collaborative_scale = anchor / collaborative_p95
+                content_scale = anchor / content_p95
+        collaborative_reference = None
+        print(f"P95 linear scaling factors: collaborative={collaborative_scale:g}, content={content_scale:g}.", flush=True)
+        distances *= content_scale
+        np.subtract(1.0, distances, out=distances)
+    elif calibration == "percentile":
+        counts = item_users.getnnz(axis=1)
+        distances = calibrated_content_distances(embeddings, content_pair_cache)
+        if collaborative_reference is not None:
+            collaborative_reference.sort()
+    elif calibration == "none":
         train_items = (item for items in histories.values() for item in items[:-2])
         counts = np.bincount(np.fromiter(train_items, dtype=np.int64), minlength=n)
         distances = content_cosine_distances(embeddings, similarity_power, content_pair_cache)
+    else:
+        raise ValueError(f"Unknown hybrid calibration: {calibration}")
     reliability = np.sqrt(counts / (counts + tau))
     # Start with zero collaborative similarity for every pair. Update only
     # pairs with shared users afterwards, using the same condensed buffer.
@@ -249,7 +284,7 @@ def hybrid_cosine_distances(
         if collaborative_reference is not None:
             cosine = np.searchsorted(collaborative_reference, cosine, side="right") / collaborative_reference.size
         offsets = n * rows - rows * (rows + 1) // 2 + columns - rows - 1
-        distances[offsets] -= beta * reliability[rows] * reliability[columns] * cosine
+        distances[offsets] -= (beta * collaborative_scale) * reliability[rows] * reliability[columns] * cosine
     return np.clip(distances, 0.0, 1.0, out=distances)
 
 
@@ -376,10 +411,10 @@ def main() -> None:
     parser.add_argument("--hybrid-tau", type=float, help="Interaction-count reliability smoothing (default: 30)")
     parser.add_argument("--hybrid-beta", type=float, help="Maximum collaborative weight (default: 1)")
     calibration = parser.add_mutually_exclusive_group()
-    calibration.add_argument("--hybrid-percentile-calibration", action="store_true", default=None,
-                             help="Calibrate both positive hybrid scores with empirical percentiles (default)")
-    calibration.add_argument("--no-hybrid-percentile-calibration", dest="hybrid_percentile_calibration",
-                             action="store_false", help="Use uncalibrated hybrid similarities")
+    calibration.add_argument("--hybrid-percentile-calibration", dest="hybrid_calibration",
+                             action="store_const", const="percentile", help="Use the earlier percentile-rank calibration")
+    calibration.add_argument("--no-hybrid-percentile-calibration", dest="hybrid_calibration",
+                             action="store_const", const="none", help="Use uncalibrated hybrid similarities")
     args = parser.parse_args()
     analysis_only = args.output is None
     if analysis_only and args.analysis_csv is None:
@@ -391,12 +426,12 @@ def main() -> None:
     hybrid = args.interactions is not None and args.embeddings is not None
     if args.analysis_sweep_only and (not hybrid or args.analysis_csv is None):
         parser.error("--analysis-sweep-only requires hybrid HAC with --analysis-csv")
-    calibrated = hybrid and args.hybrid_percentile_calibration is not False
+    calibration_mode = (args.hybrid_calibration or "linear") if hybrid else "none"
     if not hybrid and (
-        args.hybrid_tau is not None or args.hybrid_beta is not None or args.hybrid_percentile_calibration is not None
+        args.hybrid_tau is not None or args.hybrid_beta is not None or args.hybrid_calibration is not None
     ):
         parser.error("hybrid settings require both --interactions and --embeddings")
-    if calibrated and args.similarity_power not in (None, 1):
+    if calibration_mode == "percentile" and args.similarity_power not in (None, 1):
         parser.error("percentile calibration uses --similarity-power 1")
     if args.gap_percentile is not None and not 0 <= args.gap_percentile <= 100:
         parser.error("--gap-percentile must be between 0 and 100")
@@ -411,7 +446,7 @@ def main() -> None:
         embeddings = np.load(args.embeddings, mmap_mode="r", allow_pickle=False)
         if embeddings.ndim != 2 or embeddings.shape[0] != args.num_items:
             parser.error(f"--embeddings must have {args.num_items} rows, one per catalog item")
-        default_power = 1 if calibrated else DEFAULT_CONTENT_HAC_POWER
+        default_power = DEFAULT_CONTENT_HAC_POWER if calibration_mode == "none" else 1
         power = default_power if args.similarity_power is None else args.similarity_power
         content_pair_cache = None
         if args.content_pair_cache_dir is not None:
@@ -419,13 +454,16 @@ def main() -> None:
         if hybrid:
             tau = DEFAULT_HYBRID_TAU if args.hybrid_tau is None else args.hybrid_tau
             beta = DEFAULT_HYBRID_BETA if args.hybrid_beta is None else args.hybrid_beta
-            print(f"Hybrid HAC: {len(embeddings):,} catalog items, power {power:g}, tau {tau:g}, beta {beta:g}.", flush=True)
-            if calibrated:
+            print(
+                f"Hybrid HAC: {len(embeddings):,} catalog items, power {power:g}, tau {tau:g}, beta {beta:g}, "
+                f"calibration {calibration_mode}.", flush=True,
+            )
+            if calibration_mode == "percentile":
                 print("Calibrating positive scores over all catalog pairs with distinct-user reliability.", flush=True)
             index = build_tree_sid_index(
                 hybrid_cosine_distances(
                     histories, embeddings, tau=tau, beta=beta, similarity_power=power,
-                    calibrate_percentiles=calibrated, content_pair_cache=content_pair_cache,
+                    calibration=calibration_mode, content_pair_cache=content_pair_cache,
                 ),
                 np.arange(args.num_items), args.gap_percentile, analysis_csv=args.analysis_csv,
                 analysis_sweep_only=args.analysis_sweep_only, analysis_only=analysis_only,

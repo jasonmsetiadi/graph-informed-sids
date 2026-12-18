@@ -271,18 +271,18 @@ def main():
     parser.add_argument("--embeddings-path", type=Path, help="Existing FLAN-T5-XL .npy matrix, sorted by numeric item ID")
     parser.add_argument(
         "--hac-similarity-power", type=float,
-        help="Content cosine exponent (5 without calibration, 1 with calibration)",
+        help="Content cosine exponent (1 for calibrated hybrid HAC, 5 otherwise)",
     )
     parser.add_argument("--hac-hybrid-tau", type=float, help="Hybrid HAC interaction-count smoothing (default: 30)")
     parser.add_argument("--hac-hybrid-beta", type=float, help="Hybrid HAC maximum collaborative weight (default: 1)")
     calibration = parser.add_mutually_exclusive_group()
     calibration.add_argument(
-        "--hac-hybrid-percentile-calibration", action="store_true", default=None,
-        help="Calibrate positive similarities before hybrid fusion (default)",
+        "--hac-hybrid-percentile-calibration", dest="hac_hybrid_calibration", action="store_const",
+        const="percentile", help="Use the earlier percentile-rank calibration",
     )
     calibration.add_argument(
-        "--no-hac-hybrid-percentile-calibration", dest="hac_hybrid_percentile_calibration", action="store_false",
-        help="Use uncalibrated hybrid similarities",
+        "--no-hac-hybrid-percentile-calibration", dest="hac_hybrid_calibration", action="store_const",
+        const="none", help="Use uncalibrated hybrid similarities",
     )
     hac_compression = parser.add_mutually_exclusive_group()
     hac_compression.add_argument("--hac-gap-percentile", type=float, help="Cosine HAC height-gap percentile (default: 5)")
@@ -300,20 +300,20 @@ def main():
         not is_hac or args.output_dir is not None or args.hac_gap_percentile is not None or args.hac_no_compression
     ):
         parser.error("--hac-analysis-only requires a HAC tokenizer and runs the full sweep without SID export options")
-    calibrated = args.tokenizer == "hybrid_hac" and args.hac_hybrid_percentile_calibration is not False
+    calibration_mode = (args.hac_hybrid_calibration or "linear") if args.tokenizer == "hybrid_hac" else "none"
     if args.hac_similarity_power is not None and (
         not uses_hac_content or not 0 < args.hac_similarity_power < float("inf")
     ):
         parser.error("--hac-similarity-power requires content_hac or hybrid_hac and a positive finite value")
-    default_power = 1 if calibrated else 5
+    default_power = 5 if calibration_mode == "none" else 1
     content_power = default_power if args.hac_similarity_power is None else args.hac_similarity_power
     if args.tokenizer != "hybrid_hac" and (
         args.hac_hybrid_tau is not None
         or args.hac_hybrid_beta is not None
-        or args.hac_hybrid_percentile_calibration is not None
+        or args.hac_hybrid_calibration is not None
     ):
         parser.error("hybrid HAC settings require --tokenizer hybrid_hac")
-    if calibrated and content_power != 1:
+    if calibration_mode == "percentile" and content_power != 1:
         parser.error("percentile calibration uses --hac-similarity-power 1")
     hybrid_tau = 30.0 if args.hac_hybrid_tau is None else args.hac_hybrid_tau
     hybrid_beta = 1.0 if args.hac_hybrid_beta is None else args.hac_hybrid_beta
@@ -351,8 +351,10 @@ def main():
             parser.error("--branch-selection-epochs must be positive for adaptive RecDMoN")
 
     output_name = f"{args.dataset}_{args.tokenizer}"
-    if calibrated:
+    if calibration_mode == "percentile":
         output_name += "_percentile"
+    elif calibration_mode == "linear":
+        output_name += f"_linear_p95_power{content_power:g}"
     elif uses_hac_content:
         output_name += f"_power{content_power:g}"
     if args.tokenizer == "hybrid_hac":
@@ -415,7 +417,9 @@ def main():
                     source_args.extend(["--interactions", str(histories_path)])
                 if args.tokenizer == "hybrid_hac":
                     source_args.extend(["--hybrid-tau", str(hybrid_tau), "--hybrid-beta", str(hybrid_beta)])
-                    if not calibrated:
+                    if calibration_mode == "percentile":
+                        source_args.append("--hybrid-percentile-calibration")
+                    elif calibration_mode == "none":
                         source_args.append("--no-hybrid-percentile-calibration")
                 if args.hac_analysis_only:
                     hac_args = ["--analysis-csv", str(analysis_csv)]
